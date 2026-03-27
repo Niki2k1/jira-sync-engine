@@ -28,8 +28,6 @@ jobs:
           node-version: "25"
           registry-url: "https://registry.npmjs.org"
 
-      - run: npm install -g npm@latest
-
       - run: vp install
 
       - run: vp pack
@@ -48,7 +46,7 @@ jobs:
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - run: npm publish --provenance --access public
+      - run: npm publish --access public
         if: steps.package.outputs.exists != 'true'
 
       - run: vp dlx changelogen gh release
