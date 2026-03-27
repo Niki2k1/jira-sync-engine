@@ -109,6 +109,10 @@ All tables live in the `jira` PostgreSQL schema.
 
 Soft-deleted records have `deleted = true` and are retained in the database.
 
+## Acknowledgements
+
+Inspired by [stripe-sync-engine](https://github.com/supabase/stripe-sync-engine) by Supabase, which pioneered the pattern of syncing third-party API data into PostgreSQL via webhooks and batch backfill. Licensed under Apache 2.0.
+
 ## Development
 
 ```bash
