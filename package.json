@@ -1,16 +1,23 @@
 {
   "name": "jira-sync-engine",
   "version": "0.0.0",
-  "description": "A starter for creating a TypeScript package.",
-  "homepage": "https://github.com/author/library#readme",
+  "description": "Sync Jira Cloud issues, comments, and worklogs into PostgreSQL via webhooks and JQL backfill.",
+  "keywords": [
+    "drizzle",
+    "jira",
+    "postgresql",
+    "sync",
+    "webhook"
+  ],
+  "homepage": "https://github.com/Niki2k1/jira-sync-engine#readme",
   "bugs": {
-    "url": "https://github.com/author/library/issues"
+    "url": "https://github.com/Niki2k1/jira-sync-engine/issues"
   },
   "license": "MIT",
-  "author": "Author Name <author.name@mail.com>",
+  "author": "Niki2k1",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/author/library.git"
+    "url": "git+https://github.com/Niki2k1/jira-sync-engine.git"
   },
   "files": [
     "dist"
