@@ -46,7 +46,7 @@ jobs:
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
 
-      - run: npm publish --access public
+      - run: npm publish --provenance --access public
         if: steps.package.outputs.exists != 'true'
 
       - run: vp dlx changelogen gh release
