@@ -32,8 +32,23 @@ jobs:
 
       - run: vp pack
 
-      - run: npm publish --access public
+      - name: Check published version
+        id: package
+        shell: bash
+        run: |
+          PACKAGE_NAME="$(node -p "JSON.parse(require('fs').readFileSync('package.json', 'utf8')).name")"
+          PACKAGE_VERSION="$(node -p "JSON.parse(require('fs').readFileSync('package.json', 'utf8')).version")"
 
-      - run: npx changelogen gh release
+          if npm view "${PACKAGE_NAME}@${PACKAGE_VERSION}" version >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Package ${PACKAGE_NAME}@${PACKAGE_VERSION} already exists on npm, skipping publish."
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - run: npm publish --access public
+        if: steps.package.outputs.exists != 'true'
+
+      - run: vp dlx changelogen gh release
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
