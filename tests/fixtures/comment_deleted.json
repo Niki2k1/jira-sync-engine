@@ -1,0 +1,17 @@
+{
+  "webhookEvent": "comment_deleted",
+  "timestamp": 1711497900000,
+  "comment": {
+    "id": "30002",
+    "self": "https://mycompany.atlassian.net/rest/api/3/issue/10001/comment/30002",
+    "author": {
+      "accountId": "user-001",
+      "displayName": "Alice Smith",
+      "emailAddress": "alice@example.com"
+    },
+    "body": "Comment to delete.",
+    "created": "2024-03-27T00:00:00.000Z",
+    "updated": "2024-03-27T00:00:00.000Z",
+    "issueId": "10001"
+  }
+}

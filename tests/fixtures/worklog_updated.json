@@ -1,0 +1,19 @@
+{
+  "webhookEvent": "worklog_updated",
+  "timestamp": 1711498100000,
+  "worklog": {
+    "id": "40001",
+    "self": "https://mycompany.atlassian.net/rest/api/3/issue/10001/worklog/40001",
+    "author": {
+      "accountId": "user-001",
+      "displayName": "Alice Smith",
+      "emailAddress": "alice@example.com"
+    },
+    "comment": "Worked on auth refactor (corrected time).",
+    "started": "2024-03-27T09:00:00.000Z",
+    "timeSpentSeconds": 7200,
+    "created": "2024-03-27T00:06:40.000Z",
+    "updated": "2024-03-27T00:08:20.000Z",
+    "issueId": "10001"
+  }
+}

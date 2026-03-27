@@ -1,0 +1,17 @@
+{
+  "webhookEvent": "comment_created",
+  "timestamp": 1711497700000,
+  "comment": {
+    "id": "30001",
+    "self": "https://mycompany.atlassian.net/rest/api/3/issue/10001/comment/30001",
+    "author": {
+      "accountId": "user-001",
+      "displayName": "Alice Smith",
+      "emailAddress": "alice@example.com"
+    },
+    "body": "This is a test comment.",
+    "created": "2024-03-27T00:01:40.000Z",
+    "updated": "2024-03-27T00:01:40.000Z",
+    "issueId": "10001"
+  }
+}

@@ -1,0 +1,31 @@
+{
+  "webhookEvent": "jira:issue_deleted",
+  "timestamp": 1711670400000,
+  "issue": {
+    "id": "10002",
+    "key": "PROJ-2",
+    "self": "https://mycompany.atlassian.net/rest/api/3/issue/10002",
+    "fields": {
+      "summary": "Old issue to delete",
+      "status": { "name": "Done" },
+      "issuetype": { "name": "Task" },
+      "priority": { "name": "Low" },
+      "assignee": null,
+      "reporter": {
+        "accountId": "user-002",
+        "displayName": "Bob Jones",
+        "emailAddress": "bob@example.com"
+      },
+      "project": {
+        "id": "10000",
+        "key": "PROJ",
+        "name": "My Project",
+        "projectTypeKey": "software"
+      },
+      "labels": [],
+      "components": [],
+      "created": "2024-03-26T00:00:00.000Z",
+      "updated": "2024-03-29T00:00:00.000Z"
+    }
+  }
+}

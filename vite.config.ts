@@ -17,4 +17,8 @@ export default defineConfig({
     },
   },
   fmt: {},
+  test: {
+    environment: "node",
+    globalSetup: ["./tests/globalSetup.ts"],
+  },
 });

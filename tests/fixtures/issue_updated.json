@@ -1,0 +1,35 @@
+{
+  "webhookEvent": "jira:issue_updated",
+  "timestamp": 1711584000000,
+  "issue": {
+    "id": "10001",
+    "key": "PROJ-1",
+    "self": "https://mycompany.atlassian.net/rest/api/3/issue/10001",
+    "fields": {
+      "summary": "Fix login bug (updated)",
+      "status": { "name": "In Progress" },
+      "issuetype": { "name": "Bug" },
+      "priority": { "name": "Critical" },
+      "assignee": {
+        "accountId": "user-001",
+        "displayName": "Alice Smith",
+        "emailAddress": "alice@example.com"
+      },
+      "reporter": {
+        "accountId": "user-002",
+        "displayName": "Bob Jones",
+        "emailAddress": "bob@example.com"
+      },
+      "project": {
+        "id": "10000",
+        "key": "PROJ",
+        "name": "My Project",
+        "projectTypeKey": "software"
+      },
+      "labels": ["backend", "auth", "urgent"],
+      "components": [{ "id": "20001", "name": "Auth" }],
+      "created": "2024-03-27T00:00:00.000Z",
+      "updated": "2024-03-28T00:00:00.000Z"
+    }
+  }
+}

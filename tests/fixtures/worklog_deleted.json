@@ -1,0 +1,19 @@
+{
+  "webhookEvent": "worklog_deleted",
+  "timestamp": 1711498200000,
+  "worklog": {
+    "id": "40002",
+    "self": "https://mycompany.atlassian.net/rest/api/3/issue/10001/worklog/40002",
+    "author": {
+      "accountId": "user-001",
+      "displayName": "Alice Smith",
+      "emailAddress": "alice@example.com"
+    },
+    "comment": "Worklog to delete.",
+    "started": "2024-03-26T09:00:00.000Z",
+    "timeSpentSeconds": 1800,
+    "created": "2024-03-26T00:00:00.000Z",
+    "updated": "2024-03-26T00:00:00.000Z",
+    "issueId": "10001"
+  }
+}

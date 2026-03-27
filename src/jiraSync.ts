@@ -1,0 +1,528 @@
+import { createHmac, timingSafeEqual } from "node:crypto";
+import { Version3Client } from "jira.js";
+import type { Version3Models } from "jira.js/version3";
+import { DatabaseClient } from "./database/client.ts";
+import { comments, issues, projects, users, worklogs } from "./schema/index.ts";
+import type {
+  Comment,
+  Issue,
+  NewComment,
+  NewIssue,
+  NewProject,
+  NewUser,
+  NewWorklog,
+  Project,
+  User,
+  Worklog,
+} from "./schema/index.ts";
+import type {
+  JiraCommentPayload,
+  JiraIssuePayload,
+  JiraSyncConfig,
+  JiraWebhookEvent,
+  JiraWorklogPayload,
+  Sync,
+  SyncBackfillParams,
+  SyncResult,
+} from "./types.ts";
+
+const DEFAULT_MAX_RESULTS = 100;
+
+export class JiraSync {
+  readonly config: JiraSyncConfig;
+  readonly client: Version3Client;
+  readonly db: DatabaseClient;
+
+  constructor(config: JiraSyncConfig) {
+    this.config = config;
+    this.client = new Version3Client({
+      host: `https://${config.jiraHost}`,
+      authentication: {
+        basic: {
+          email: config.jiraEmail,
+          apiToken: config.jiraApiToken,
+        },
+      },
+    });
+    const databaseUrl = config.databaseUrl ?? process.env.DATABASE_URL ?? "";
+    this.db = new DatabaseClient(databaseUrl, config.maxPostgresConnections);
+  }
+
+  async close(): Promise<void> {
+    await this.db.end();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Webhook flow
+  // ---------------------------------------------------------------------------
+
+  async processWebhook(payload: Buffer, signature: string): Promise<void> {
+    if (!this.config.jiraWebhookSecret) {
+      throw new Error("jiraWebhookSecret is required for webhook verification");
+    }
+    const expected = createHmac("sha256", this.config.jiraWebhookSecret)
+      .update(payload)
+      .digest("hex");
+    const expectedBuf = Buffer.from(expected, "hex");
+    const receivedBuf = Buffer.from(signature.replace(/^sha256=/, ""), "hex");
+    if (expectedBuf.length !== receivedBuf.length || !timingSafeEqual(expectedBuf, receivedBuf)) {
+      throw new Error("Webhook signature verification failed");
+    }
+    const event = JSON.parse(payload.toString("utf-8")) as JiraWebhookEvent;
+    return this.processEvent(event);
+  }
+
+  async processEvent(event: JiraWebhookEvent): Promise<void> {
+    const timestamp = new Date(event.timestamp ?? Date.now());
+    switch (event.webhookEvent) {
+      case "jira:issue_created":
+      case "jira:issue_updated":
+        if (event.issue) {
+          await this.upsertIssues([event.issue], false, timestamp);
+        }
+        break;
+      case "jira:issue_deleted":
+        if (event.issue) {
+          await this.db.softDelete(issues, issues.id, event.issue.id, timestamp);
+        }
+        break;
+      case "comment_created":
+      case "comment_updated":
+        if (event.comment) {
+          await this.upsertComments([event.comment], false, timestamp);
+        }
+        break;
+      case "comment_deleted":
+        if (event.comment) {
+          await this.db.softDelete(comments, comments.id, event.comment.id, timestamp);
+        }
+        break;
+      case "worklog_created":
+      case "worklog_updated":
+        if (event.worklog) {
+          await this.upsertWorklogs([event.worklog], false, timestamp);
+        }
+        break;
+      case "worklog_deleted":
+        if (event.worklog) {
+          await this.db.softDelete(worklogs, worklogs.id, event.worklog.id, timestamp);
+        }
+        break;
+      default:
+        this.config.logger?.debug({ webhookEvent: event.webhookEvent }, "Unhandled webhook event");
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Backfill flow
+  // ---------------------------------------------------------------------------
+
+  async syncBackfill(params?: SyncBackfillParams): Promise<Sync> {
+    const issueResult = await this.syncIssues(params);
+    const commentResult = await this.syncComments();
+    const worklogResult = await this.syncWorklogs();
+    return {
+      issues: issueResult,
+      comments: commentResult,
+      worklogs: worklogResult,
+    };
+  }
+
+  async syncIssues(params?: SyncBackfillParams): Promise<SyncResult> {
+    const jql = params?.jql ?? "ORDER BY updated DESC";
+    const maxResults = params?.maxResults ?? DEFAULT_MAX_RESULTS;
+    let nextPageToken: string | undefined;
+    let synced = 0;
+    let errors = 0;
+    do {
+      try {
+        const page = await this.client.issueSearch.searchForIssuesUsingJqlEnhancedSearchPost({
+          jql,
+          maxResults,
+          fields: ["*all"],
+          nextPageToken,
+        });
+        const rows = (page.issues ?? []).map(apiIssueToNewIssue);
+        await this.db.upsertManyWithTimestampProtection(
+          rows,
+          issues,
+          issues.id,
+          issues.lastSyncedAt,
+          new Date(),
+        );
+        synced += rows.length;
+        nextPageToken = page.nextPageToken;
+        if (rows.length === 0) break;
+      } catch (err) {
+        this.config.logger?.error({ nextPageToken, err }, "Fetch/upsert error");
+        errors++;
+        break;
+      }
+    } while (nextPageToken);
+    return { synced, errors };
+  }
+
+  async syncComments(issueIds?: string[]): Promise<SyncResult> {
+    const ids =
+      issueIds ?? (await this.db.db.select({ id: issues.id }).from(issues)).map((r) => r.id);
+
+    let synced = 0;
+    let errors = 0;
+    for (const issueId of ids) {
+      try {
+        const result = await this.fetchAndUpsert(
+          (startAt) =>
+            this.client.issueComments.getComments({
+              issueIdOrKey: issueId,
+              startAt,
+              maxResults: DEFAULT_MAX_RESULTS,
+            }),
+          async (page) => {
+            const raw = (page.comments ?? []).map((c) => apiCommentToNewComment(c, issueId));
+            await this.upsertCommentsRaw(raw, new Date());
+            return raw.length;
+          },
+          (page) => ({
+            startAt: (page.startAt ?? 0) + (page.comments?.length ?? 0),
+            total: page.total ?? 0,
+            count: page.comments?.length ?? 0,
+          }),
+        );
+        synced += result.synced;
+        errors += result.errors;
+      } catch (err) {
+        this.config.logger?.error({ issueId, err }, "Failed to sync comments");
+        errors++;
+      }
+    }
+    return { synced, errors };
+  }
+
+  async syncWorklogs(issueIds?: string[]): Promise<SyncResult> {
+    const ids =
+      issueIds ?? (await this.db.db.select({ id: issues.id }).from(issues)).map((r) => r.id);
+
+    let synced = 0;
+    let errors = 0;
+    for (const issueId of ids) {
+      try {
+        const result = await this.fetchAndUpsert(
+          (startAt) =>
+            this.client.issueWorklogs.getIssueWorklog({
+              issueIdOrKey: issueId,
+              startAt,
+              maxResults: DEFAULT_MAX_RESULTS,
+            }),
+          async (page) => {
+            const raw = (page.worklogs ?? []).map((w) => apiWorklogToNewWorklog(w, issueId));
+            await this.upsertWorklogsRaw(raw, new Date());
+            return raw.length;
+          },
+          (page) => ({
+            startAt: (page.startAt ?? 0) + (page.worklogs?.length ?? 0),
+            total: page.total ?? 0,
+            count: page.worklogs?.length ?? 0,
+          }),
+        );
+        synced += result.synced;
+        errors += result.errors;
+      } catch (err) {
+        this.config.logger?.error({ issueId, err }, "Failed to sync worklogs");
+        errors++;
+      }
+    }
+    return { synced, errors };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Upsert methods (called by both webhook + backfill flows)
+  // ---------------------------------------------------------------------------
+
+  async upsertIssues(
+    rawIssues: JiraIssuePayload[],
+    backfill = false,
+    timestamp = new Date(),
+  ): Promise<Issue[]> {
+    if (rawIssues.length === 0) return [];
+
+    if (backfill && (this.config.backfillRelatedEntities ?? true)) {
+      const userIds = extractUserIds(rawIssues);
+      const projectIds = extractProjectIds(rawIssues);
+      await Promise.all([this.backfillUsers(userIds), this.backfillProjects(projectIds)]);
+    }
+
+    const rows: NewIssue[] = rawIssues.map(webhookIssueToNewIssue);
+    return this.db.upsertManyWithTimestampProtection(
+      rows,
+      issues,
+      issues.id,
+      issues.lastSyncedAt,
+      timestamp,
+    ) as Promise<Issue[]>;
+  }
+
+  async upsertComments(
+    rawComments: JiraCommentPayload[],
+    _backfill = false,
+    timestamp = new Date(),
+  ): Promise<Comment[]> {
+    if (rawComments.length === 0) return [];
+    const rows: NewComment[] = rawComments.map((c) => webhookCommentToNewComment(c));
+    return this.upsertCommentsRaw(rows, timestamp);
+  }
+
+  async upsertWorklogs(
+    rawWorklogs: JiraWorklogPayload[],
+    _backfill = false,
+    timestamp = new Date(),
+  ): Promise<Worklog[]> {
+    if (rawWorklogs.length === 0) return [];
+    const rows: NewWorklog[] = rawWorklogs.map((w) => webhookWorklogToNewWorklog(w));
+    return this.upsertWorklogsRaw(rows, timestamp);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Private helpers
+  // ---------------------------------------------------------------------------
+
+  private async upsertCommentsRaw(rows: NewComment[], timestamp: Date): Promise<Comment[]> {
+    return this.db.upsertManyWithTimestampProtection(
+      rows,
+      comments,
+      comments.id,
+      comments.lastSyncedAt,
+      timestamp,
+    ) as Promise<Comment[]>;
+  }
+
+  private async upsertWorklogsRaw(rows: NewWorklog[], timestamp: Date): Promise<Worklog[]> {
+    return this.db.upsertManyWithTimestampProtection(
+      rows,
+      worklogs,
+      worklogs.id,
+      worklogs.lastSyncedAt,
+      timestamp,
+    ) as Promise<Worklog[]>;
+  }
+
+  private async backfillUsers(accountIds: string[]): Promise<void> {
+    if (accountIds.length === 0) return;
+    const missing = await this.db.findMissingIds(users, users.accountId, accountIds);
+    if (missing.length === 0) return;
+    const fetched = await Promise.allSettled(
+      missing.map((id) => this.client.users.getUser({ accountId: id })),
+    );
+    const rows: NewUser[] = fetched
+      .filter((r): r is PromiseFulfilledResult<Version3Models.User> => r.status === "fulfilled")
+      .map((r) => ({
+        accountId: r.value.accountId ?? "",
+        displayName: r.value.displayName ?? null,
+        email: r.value.emailAddress ?? null,
+        lastSyncedAt: new Date(),
+      }));
+    if (rows.length > 0) {
+      await this.db.upsertMany(rows, users, users.accountId);
+    }
+  }
+
+  private async backfillProjects(projectKeys: string[]): Promise<void> {
+    if (projectKeys.length === 0) return;
+    const missing = await this.db.findMissingIds(projects, projects.key, projectKeys);
+    if (missing.length === 0) return;
+    const fetched = await Promise.allSettled(
+      missing.map((key) => this.client.projects.getProject({ projectIdOrKey: key })),
+    );
+    const rows: NewProject[] = fetched
+      .filter((r): r is PromiseFulfilledResult<Version3Models.Project> => r.status === "fulfilled")
+      .map((r) => ({
+        id: r.value.id ?? "",
+        key: r.value.key ?? "",
+        name: r.value.name ?? null,
+        projectType: r.value.projectTypeKey ?? null,
+        lastSyncedAt: new Date(),
+      }));
+    if (rows.length > 0) {
+      await this.db.upsertMany(rows, projects, projects.id);
+    }
+  }
+
+  private async fetchAndUpsert<TPage>(
+    fetchFn: (startAt: number) => Promise<TPage>,
+    processFn: (page: TPage) => Promise<number>,
+    paginationFn: (page: TPage) => { startAt: number; total: number; count: number },
+  ): Promise<SyncResult> {
+    let startAt = 0;
+    let total = Infinity;
+    let synced = 0;
+    let errors = 0;
+    while (startAt < total) {
+      try {
+        const page = await fetchFn(startAt);
+        const { startAt: nextStart, total: pageTotal, count } = paginationFn(page);
+        total = pageTotal;
+        const processed = await processFn(page);
+        synced += processed;
+        startAt = nextStart;
+        if (count === 0) break;
+      } catch (err) {
+        this.config.logger?.error({ startAt, err }, "Fetch/upsert error");
+        errors++;
+        break;
+      }
+    }
+    return { synced, errors };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Mapping: Jira REST API models → DB rows (backfill flow)
+// ---------------------------------------------------------------------------
+
+function apiIssueToNewIssue(issue: Version3Models.Issue): NewIssue {
+  const f = issue.fields;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const allFields = f as Record<string, any>;
+  const customFields: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(allFields)) {
+    if (k.startsWith("customfield_") && k !== "customfield_10014" && k !== "customfield_10020") {
+      customFields[k] = v;
+    }
+  }
+  const sprint = (
+    allFields["customfield_10020"] as Array<{ id: number; name: string }> | null
+  )?.[0];
+  return {
+    id: issue.id,
+    key: issue.key,
+    summary: f.summary ?? null,
+    status: f.status?.name ?? null,
+    issueType: f.issuetype?.name ?? null,
+    priority: f.priority?.name ?? null,
+    assignee: f.assignee?.accountId ?? null,
+    reporter: f.reporter?.accountId ?? null,
+    projectKey: allFields["project"]?.key ?? null,
+    projectId: allFields["project"]?.id ?? null,
+    epicId: f.parent?.id ?? allFields["customfield_10014"] ?? null,
+    sprintId: sprint ? String(sprint.id) : null,
+    labels: f.labels ?? null,
+    components: f.components?.map((c) => ({ id: c.id ?? "", name: c.name ?? "" })) ?? null,
+    customFields: Object.keys(customFields).length > 0 ? customFields : null,
+    deleted: false,
+    created: f.created ? new Date(f.created) : null,
+    updated: f.updated ? new Date(f.updated) : null,
+    lastSyncedAt: null,
+  };
+}
+
+function apiCommentToNewComment(c: Version3Models.Comment, issueId: string): NewComment {
+  return {
+    id: c.id ?? "",
+    issueId,
+    author: c.author?.accountId ?? null,
+    body: typeof c.body === "string" ? c.body : JSON.stringify(c.body ?? null),
+    deleted: false,
+    created: c.created ? new Date(c.created) : null,
+    updated: c.updated ? new Date(c.updated) : null,
+    lastSyncedAt: null,
+  };
+}
+
+function apiWorklogToNewWorklog(w: Version3Models.Worklog, issueId: string): NewWorklog {
+  return {
+    id: w.id ?? "",
+    issueId,
+    author: w.author?.accountId ?? null,
+    comment:
+      typeof w.comment === "string" ? w.comment : w.comment ? JSON.stringify(w.comment) : null,
+    timeSpentSeconds: w.timeSpentSeconds ?? null,
+    started: w.started ? new Date(w.started) : null,
+    deleted: false,
+    created: w.created ? new Date(w.created) : null,
+    updated: w.updated ? new Date(w.updated) : null,
+    lastSyncedAt: null,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Mapping: Webhook payloads → DB rows
+// ---------------------------------------------------------------------------
+
+function webhookIssueToNewIssue(issue: JiraIssuePayload): NewIssue {
+  const f = issue.fields;
+  const customFields: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(f)) {
+    if (k.startsWith("customfield_") && k !== "customfield_10014" && k !== "customfield_10020") {
+      customFields[k] = v;
+    }
+  }
+  const sprint = (f.customfield_10020 ?? [])[0];
+  return {
+    id: issue.id,
+    key: issue.key,
+    summary: (f.summary as string | null) ?? null,
+    status: f.status?.name ?? null,
+    issueType: f.issuetype?.name ?? null,
+    priority: f.priority?.name ?? null,
+    assignee: f.assignee?.accountId ?? null,
+    reporter: f.reporter?.accountId ?? null,
+    projectKey: f.project?.key ?? null,
+    projectId: f.project?.id ?? null,
+    epicId: f.parent?.id ?? (f.customfield_10014 as string | undefined) ?? null,
+    sprintId: sprint ? String(sprint.id) : null,
+    labels: (f.labels as string[] | undefined) ?? null,
+    components: (f.components as Array<{ id: string; name: string }> | undefined) ?? null,
+    customFields: Object.keys(customFields).length > 0 ? customFields : null,
+    deleted: false,
+    created: f.created ? new Date(f.created as string) : null,
+    updated: f.updated ? new Date(f.updated as string) : null,
+    lastSyncedAt: null,
+  };
+}
+
+function webhookCommentToNewComment(c: JiraCommentPayload): NewComment {
+  return {
+    id: c.id ?? "",
+    issueId: c.issueId ?? "",
+    author: c.author?.accountId ?? null,
+    body: typeof c.body === "string" ? c.body : JSON.stringify(c.body ?? null),
+    deleted: false,
+    created: c.created ? new Date(c.created as string) : null,
+    updated: c.updated ? new Date(c.updated as string) : null,
+    lastSyncedAt: null,
+  };
+}
+
+function webhookWorklogToNewWorklog(w: JiraWorklogPayload): NewWorklog {
+  return {
+    id: w.id ?? "",
+    issueId: w.issueId ?? "",
+    author: w.author?.accountId ?? null,
+    comment:
+      typeof w.comment === "string" ? w.comment : w.comment ? JSON.stringify(w.comment) : null,
+    timeSpentSeconds: w.timeSpentSeconds ?? null,
+    started: w.started ? new Date(w.started) : null,
+    deleted: false,
+    created: w.created ? new Date(w.created) : null,
+    updated: w.updated ? new Date(w.updated) : null,
+    lastSyncedAt: null,
+  };
+}
+
+function extractUserIds(rawIssues: JiraIssuePayload[]): string[] {
+  const ids = new Set<string>();
+  for (const issue of rawIssues) {
+    if (issue.fields.assignee?.accountId) ids.add(issue.fields.assignee.accountId);
+    if (issue.fields.reporter?.accountId) ids.add(issue.fields.reporter.accountId);
+  }
+  return [...ids];
+}
+
+function extractProjectIds(rawIssues: JiraIssuePayload[]): string[] {
+  const keys = new Set<string>();
+  for (const issue of rawIssues) {
+    if (issue.fields.project?.key) keys.add(issue.fields.project.key);
+  }
+  return [...keys];
+}
+
+export type { Issue, Comment, Worklog, User, Project };
