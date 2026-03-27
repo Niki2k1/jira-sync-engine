@@ -30,7 +30,7 @@ jobs:
 
       - uses: voidzero-dev/setup-vp@v1
         with:
-          node-version: "22"
+          node-version: "25"
           cache: true
 
       - run: vp install

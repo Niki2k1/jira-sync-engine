@@ -20,12 +20,12 @@ jobs:
 
       - uses: voidzero-dev/setup-vp@v1
         with:
-          node-version: "22"
+          node-version: "25"
           cache: true
 
       - uses: actions/setup-node@v4
         with:
-          node-version: "22"
+          node-version: "25"
           registry-url: "https://registry.npmjs.org"
 
       - run: vp install
