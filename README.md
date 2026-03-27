@@ -44,6 +44,8 @@ type JiraSyncConfig = {
   databaseUrl?: string;
   maxPostgresConnections?: number; // default: 10
   backfillRelatedEntities?: boolean; // auto-upsert FK parents (users/projects), default: true
+  customFieldMappings?: CustomFieldMapping[]; // see "Custom fields" below
+  additionalJqlFields?: string[]; // extra Jira fields to fetch alongside mapped ones
   logger?: {
     debug: (obj: unknown, msg?: string) => void;
     error: (obj: unknown, msg?: string) => void;
@@ -79,13 +81,86 @@ await sync.syncWorklogs(["10001", "10002"]);
 await sync.syncBackfill({ jql: "project = MYPROJ" });
 ```
 
+## Custom fields
+
+Jira instances assign different numeric IDs to the same logical custom field (e.g. `customfield_10031` on one instance might mean "urgency" and on another it means something else entirely). The `customFieldMappings` option lets each deployment declare its own mapping from Jira field IDs to stable column names in the `issues` table.
+
+### Built-in extractors
+
+| Strategy      | Extracts                                               |
+| ------------- | ------------------------------------------------------ |
+| `'direct'`    | The raw field value as-is (strings, numbers, booleans) |
+| `'value'`     | `.value` from a Jira option object `{ value: "..." }`  |
+| `'accountId'` | `.accountId` from a Jira user object                   |
+
+For anything more complex, pass a function `(raw: unknown) => unknown`.
+
+### Example
+
+```ts
+import { JiraSync, runMigrations } from "jira-sync-engine";
+
+const sync = new JiraSync({
+  jiraHost: "mycompany.atlassian.net",
+  jiraEmail: "you@example.com",
+  jiraApiToken: process.env.JIRA_API_TOKEN,
+  databaseUrl: process.env.DATABASE_URL,
+  customFieldMappings: [
+    // "impact" is a plain text field on this instance
+    { jiraFieldId: "customfield_10108", column: "impact", extract: "direct" },
+    // "urgency" and "systemName" are single-select option objects
+    { jiraFieldId: "customfield_10031", column: "urgency", extract: "value" },
+    { jiraFieldId: "customfield_10004", column: "systemName", extract: "value" },
+    // "ownerId" is a user object — extract the account ID
+    { jiraFieldId: "customfield_10213", column: "ownerId", extract: "accountId" },
+    // Sprint data: use the reserved "_sprint" column name to trigger sprint table upserts
+    { jiraFieldId: "customfield_10020", column: "_sprint", extract: (r) => r },
+    // Organization data: use "_organizations" to trigger organization table upserts
+    { jiraFieldId: "customfield_10002", column: "_organizations", extract: (r) => r },
+  ],
+});
+```
+
+A different Jira instance simply uses different `jiraFieldId` values — the column names and extraction logic stay the same across deployments.
+
+Any custom field that is **not** covered by a mapping is still captured in the `issues.custom_fields` JSONB column, so no data is lost.
+
+### Reserved column names for relational side-effects
+
+Two column names have special meaning and trigger additional table upserts alongside the issue row:
+
+| Column           | Side-effect                                                                          |
+| ---------------- | ------------------------------------------------------------------------------------ |
+| `_sprint`        | Upserts the sprint into `jira.sprints` and populates `issues.sprint_id`              |
+| `_organizations` | Upserts organizations into `jira.organizations` and syncs `jira.issue_organizations` |
+
+### Built-in extended columns
+
+The following columns on `issues` are always populated from standard Jira fields when present — no mapping required:
+
+| Column                | Source                                        |
+| --------------------- | --------------------------------------------- |
+| `parentKey`           | `fields.parent.key`                           |
+| `isDone`              | `fields.status.statusCategory.key === "done"` |
+| `statusCategoryColor` | `fields.status.statusCategory.colorName`      |
+| `timeEstimate`        | `fields.timeoriginalestimate` (seconds)       |
+| `timeSpent`           | `fields.timespent` (seconds)                  |
+| `description`         | `fields.description` (ADF stored as JSONB)    |
+
 ## Querying synced data
 
 The Drizzle schema tables are exported so you can query with your own Drizzle instance:
 
 ```ts
 import { drizzle } from "drizzle-orm/node-postgres";
-import { issues, comments, worklogs } from "jira-sync-engine";
+import {
+  issues,
+  comments,
+  worklogs,
+  sprints,
+  organizations,
+  issueOrganizations,
+} from "jira-sync-engine";
 import { eq } from "drizzle-orm";
 
 const db = drizzle(pool);
@@ -93,19 +168,32 @@ const db = drizzle(pool);
 const openIssues = await db.select().from(issues).where(eq(issues.status, "In Progress"));
 
 const issueComments = await db.select().from(comments).where(eq(comments.issueId, "10001"));
+
+// Query using the stable canonical columns populated via customFieldMappings
+const criticalIssues = await db.select().from(issues).where(eq(issues.urgency, "Critical"));
+
+// Query sprint membership
+const sprintIssues = await db
+  .select()
+  .from(issues)
+  .innerJoin(sprints, eq(issues.sprintId, sprints.jiraId.toString()))
+  .where(eq(sprints.state, "active"));
 ```
 
 ### Schema
 
 All tables live in the `jira` PostgreSQL schema.
 
-| Table      | Key columns                                                                                                                                                              |
-| ---------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `issues`   | `id`, `key`, `summary`, `status`, `issueType`, `priority`, `assignee`, `reporter`, `projectKey`, `labels`, `components`, `deleted`, `created`, `updated`, `lastSyncedAt` |
-| `comments` | `id`, `issueId`, `author`, `body`, `deleted`, `created`, `updated`, `lastSyncedAt`                                                                                       |
-| `worklogs` | `id`, `issueId`, `author`, `timeSpentSeconds`, `comment`, `started`, `deleted`, `created`, `updated`, `lastSyncedAt`                                                     |
-| `users`    | `accountId`, `displayName`, `email`, `lastSyncedAt`                                                                                                                      |
-| `projects` | `id`, `key`, `name`, `projectType`, `lastSyncedAt`                                                                                                                       |
+| Table                 | Key columns                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| --------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `issues`              | `id`, `key` _(unique)_, `summary`, `status`, `issueType`, `priority`, `assignee`, `reporter`, `projectKey`, `epicId`, `sprintId`, `labels`, `components`, `customFields` _(JSONB bag for unmapped fields)_, `impact`, `urgency`, `systemName`, `orderNumber`, `billingTarget`, `billingStatus`, `reporterField`, `ownerId`, `timeEstimate`, `timeSpent`, `parentKey`, `isDone`, `statusCategoryColor`, `description`, `deleted`, `created`, `updated`, `lastSyncedAt` |
+| `comments`            | `id`, `issueId`, `issueKey`, `author`, `authorAccountId`, `authorName`, `authorAvatar`, `body` _(JSONB)_, `jsdPublic`, `deleted`, `created`, `updated`, `lastSyncedAt`                                                                                                                                                                                                                                                                                                |
+| `worklogs`            | `id`, `issueId`, `author`, `timeSpentSeconds`, `comment`, `started`, `deleted`, `created`, `updated`, `lastSyncedAt`                                                                                                                                                                                                                                                                                                                                                  |
+| `users`               | `accountId`, `displayName`, `email`, `avatarUrl`, `lastSyncedAt`                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `projects`            | `id`, `key`, `name`, `projectType`, `lastSyncedAt`                                                                                                                                                                                                                                                                                                                                                                                                                    |
+| `sprints`             | `jiraId`, `name`, `state`, `boardId`                                                                                                                                                                                                                                                                                                                                                                                                                                  |
+| `organizations`       | `jiraId`, `name`                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
+| `issue_organizations` | `issueKey`, `organizationId` _(join table, cascade-deleted with issue)_                                                                                                                                                                                                                                                                                                                                                                                               |
 
 Soft-deleted records have `deleted = true` and are retained in the database.
 

@@ -13,3 +13,12 @@ export type { User, NewUser } from "./users.ts";
 
 export { projects } from "./projects.ts";
 export type { Project, NewProject } from "./projects.ts";
+
+export { sprints } from "./sprints.ts";
+export type { Sprint, NewSprint } from "./sprints.ts";
+
+export { organizations } from "./organizations.ts";
+export type { Organization, NewOrganization } from "./organizations.ts";
+
+export { issueOrganizations } from "./issueOrganizations.ts";
+export type { IssueOrganization, NewIssueOrganization } from "./issueOrganizations.ts";

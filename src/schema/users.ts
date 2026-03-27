@@ -6,6 +6,7 @@ export const users = jiraSchema.table("users", {
   accountId: text("account_id").primaryKey(),
   displayName: text("display_name"),
   email: text("email"),
+  avatarUrl: text("avatar_url"), // 48x48 avatar URL
   lastSyncedAt: timestamp("last_synced_at", { withTimezone: true }),
 });
 

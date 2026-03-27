@@ -1,21 +1,39 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { eq } from "drizzle-orm";
 import { Version3Client } from "jira.js";
 import type { Version3Models } from "jira.js/version3";
 import { DatabaseClient } from "./database/client.ts";
-import { comments, issues, projects, users, worklogs } from "./schema/index.ts";
+import { applyCustomFieldMappings, buildJqlFields } from "./fieldExtractors.ts";
+import {
+  comments,
+  issueOrganizations,
+  issues,
+  organizations,
+  projects,
+  sprints,
+  users,
+  worklogs,
+} from "./schema/index.ts";
 import type {
   Comment,
   Issue,
+  IssueOrganization,
   NewComment,
   NewIssue,
+  NewIssueOrganization,
+  NewOrganization,
   NewProject,
+  NewSprint,
   NewUser,
   NewWorklog,
+  Organization,
   Project,
+  Sprint,
   User,
   Worklog,
 } from "./schema/index.ts";
 import type {
+  CustomFieldMapping,
   JiraCommentPayload,
   JiraIssuePayload,
   JiraSyncConfig,
@@ -131,6 +149,7 @@ export class JiraSync {
   async syncIssues(params?: SyncBackfillParams): Promise<SyncResult> {
     const jql = params?.jql ?? "ORDER BY updated DESC";
     const maxResults = params?.maxResults ?? DEFAULT_MAX_RESULTS;
+    const fields = buildJqlFields(this.config.customFieldMappings, this.config.additionalJqlFields);
     let nextPageToken: string | undefined;
     let synced = 0;
     let errors = 0;
@@ -139,10 +158,12 @@ export class JiraSync {
         const page = await this.client.issueSearch.searchForIssuesUsingJqlEnhancedSearchPost({
           jql,
           maxResults,
-          fields: ["*all"],
+          fields,
           nextPageToken,
         });
-        const rows = (page.issues ?? []).map(apiIssueToNewIssue);
+        const rawIssues = page.issues ?? [];
+        await this.upsertSprintsFromApiIssues(rawIssues);
+        const rows = rawIssues.map((i) => apiIssueToNewIssue(i, this.config.customFieldMappings));
         await this.db.upsertManyWithTimestampProtection(
           rows,
           issues,
@@ -150,6 +171,7 @@ export class JiraSync {
           issues.lastSyncedAt,
           new Date(),
         );
+        await this.upsertOrganizationsFromApiIssues(rawIssues);
         synced += rows.length;
         nextPageToken = page.nextPageToken;
         if (rows.length === 0) break;
@@ -251,14 +273,22 @@ export class JiraSync {
       await Promise.all([this.backfillUsers(userIds), this.backfillProjects(projectIds)]);
     }
 
-    const rows: NewIssue[] = rawIssues.map(webhookIssueToNewIssue);
-    return this.db.upsertManyWithTimestampProtection(
+    await this.upsertSprintsFromWebhookIssues(rawIssues);
+
+    const rows: NewIssue[] = rawIssues.map((i) =>
+      webhookIssueToNewIssue(i, this.config.customFieldMappings),
+    );
+    const result = (await this.db.upsertManyWithTimestampProtection(
       rows,
       issues,
       issues.id,
       issues.lastSyncedAt,
       timestamp,
-    ) as Promise<Issue[]>;
+    )) as Issue[];
+
+    await this.upsertOrganizationsFromWebhookIssues(rawIssues);
+
+    return result;
   }
 
   async upsertComments(
@@ -268,7 +298,7 @@ export class JiraSync {
   ): Promise<Comment[]> {
     if (rawComments.length === 0) return [];
     const rows: NewComment[] = rawComments.map((c) => webhookCommentToNewComment(c));
-    return this.upsertCommentsRaw(rows, timestamp);
+    return this.upsertCommentsRaw(rows, timestamp) as Promise<Comment[]>;
   }
 
   async upsertWorklogs(
@@ -318,6 +348,7 @@ export class JiraSync {
         accountId: r.value.accountId ?? "",
         displayName: r.value.displayName ?? null,
         email: r.value.emailAddress ?? null,
+        avatarUrl: r.value.avatarUrls?.["48x48"] ?? null,
         lastSyncedAt: new Date(),
       }));
     if (rows.length > 0) {
@@ -343,6 +374,115 @@ export class JiraSync {
       }));
     if (rows.length > 0) {
       await this.db.upsertMany(rows, projects, projects.id);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Sprint helpers
+  // ---------------------------------------------------------------------------
+
+  private sprintFieldId(): string | undefined {
+    return this.config.customFieldMappings?.find((m) => m.column === "_sprint")?.jiraFieldId;
+  }
+
+  private orgFieldId(): string | undefined {
+    return this.config.customFieldMappings?.find((m) => m.column === "_organizations")?.jiraFieldId;
+  }
+
+  private async upsertSprintsFromApiIssues(rawIssues: Version3Models.Issue[]): Promise<void> {
+    const sprintField = this.sprintFieldId() ?? "customfield_10020";
+    const rows: NewSprint[] = [];
+    for (const issue of rawIssues) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const sprintArr = (issue.fields as Record<string, any>)[sprintField];
+      if (Array.isArray(sprintArr)) {
+        for (const s of sprintArr) {
+          if (s?.id != null && s?.name != null && s?.state != null) {
+            rows.push({ jiraId: s.id, name: s.name, state: s.state, boardId: s.boardId ?? null });
+          }
+        }
+      }
+    }
+    if (rows.length > 0) {
+      await this.db.upsertMany(rows, sprints, sprints.jiraId);
+    }
+  }
+
+  private async upsertSprintsFromWebhookIssues(rawIssues: JiraIssuePayload[]): Promise<void> {
+    const sprintField = this.sprintFieldId() ?? "customfield_10020";
+    const rows: NewSprint[] = [];
+    for (const issue of rawIssues) {
+      const sprintArr = issue.fields[sprintField] as
+        | Array<{ id: number; name: string; state: string; boardId?: number }>
+        | null
+        | undefined;
+      if (Array.isArray(sprintArr)) {
+        for (const s of sprintArr) {
+          if (s?.id != null && s?.name != null && s?.state != null) {
+            rows.push({ jiraId: s.id, name: s.name, state: s.state, boardId: s.boardId ?? null });
+          }
+        }
+      }
+    }
+    if (rows.length > 0) {
+      await this.db.upsertMany(rows, sprints, sprints.jiraId);
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Organization helpers
+  // ---------------------------------------------------------------------------
+
+  private async upsertOrganizationsFromApiIssues(rawIssues: Version3Models.Issue[]): Promise<void> {
+    const orgField = this.orgFieldId();
+    if (!orgField) return;
+    const orgRows: NewOrganization[] = [];
+    const joinRows: NewIssueOrganization[] = [];
+    for (const issue of rawIssues) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const orgs = (issue.fields as Record<string, any>)[orgField];
+      if (!Array.isArray(orgs)) continue;
+      for (const org of orgs) {
+        if (org?.id != null && org?.name != null) {
+          orgRows.push({ jiraId: org.id, name: org.name });
+          joinRows.push({ issueKey: issue.key, organizationId: org.id });
+        }
+      }
+    }
+    await this.syncOrgJoinRows(orgRows, joinRows);
+  }
+
+  private async upsertOrganizationsFromWebhookIssues(rawIssues: JiraIssuePayload[]): Promise<void> {
+    const orgField = this.orgFieldId();
+    if (!orgField) return;
+    const orgRows: NewOrganization[] = [];
+    const joinRows: NewIssueOrganization[] = [];
+    for (const issue of rawIssues) {
+      const orgs = issue.fields[orgField] as Array<{ id: number; name: string }> | null | undefined;
+      if (!Array.isArray(orgs)) continue;
+      for (const org of orgs) {
+        if (org?.id != null && org?.name != null) {
+          orgRows.push({ jiraId: org.id, name: org.name });
+          joinRows.push({ issueKey: issue.key, organizationId: org.id });
+        }
+      }
+    }
+    await this.syncOrgJoinRows(orgRows, joinRows);
+  }
+
+  private async syncOrgJoinRows(
+    orgRows: NewOrganization[],
+    joinRows: NewIssueOrganization[],
+  ): Promise<void> {
+    if (orgRows.length > 0) {
+      await this.db.upsertMany(orgRows, organizations, organizations.jiraId);
+    }
+    const issueKeys = [...new Set(joinRows.map((r) => r.issueKey))];
+    for (const key of issueKeys) {
+      await this.db.db.delete(issueOrganizations).where(eq(issueOrganizations.issueKey, key));
+    }
+    if (joinRows.length > 0) {
+      await this.db.db.insert(issueOrganizations).values(joinRows).onConflictDoNothing();
     }
   }
 
@@ -378,19 +518,34 @@ export class JiraSync {
 // Mapping: Jira REST API models → DB rows (backfill flow)
 // ---------------------------------------------------------------------------
 
-function apiIssueToNewIssue(issue: Version3Models.Issue): NewIssue {
+function apiIssueToNewIssue(
+  issue: Version3Models.Issue,
+  mappings?: CustomFieldMapping[],
+): NewIssue {
   const f = issue.fields;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const allFields = f as Record<string, any>;
+
+  // Apply consumer-configured mappings first
+  const { extracted, consumedIds } = mappings?.length
+    ? applyCustomFieldMappings(allFields, mappings)
+    : { extracted: {}, consumedIds: new Set<string>() };
+
+  // Built-in exclusions that are promoted to dedicated columns
+  const builtinExclusions = new Set(["customfield_10014", "customfield_10020"]);
+
+  // Everything else falls into the JSONB bag
   const customFields: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(allFields)) {
-    if (k.startsWith("customfield_") && k !== "customfield_10014" && k !== "customfield_10020") {
+    if (k.startsWith("customfield_") && !builtinExclusions.has(k) && !consumedIds.has(k)) {
       customFields[k] = v;
     }
   }
+
   const sprint = (
     allFields["customfield_10020"] as Array<{ id: number; name: string }> | null
   )?.[0];
+
   return {
     id: issue.id,
     key: issue.key,
@@ -407,6 +562,18 @@ function apiIssueToNewIssue(issue: Version3Models.Issue): NewIssue {
     labels: f.labels ?? null,
     components: f.components?.map((c) => ({ id: c.id ?? "", name: c.name ?? "" })) ?? null,
     customFields: Object.keys(customFields).length > 0 ? customFields : null,
+    // Always-extracted extended fields
+    parentKey: (f.parent as { key?: string } | null)?.key ?? null,
+    isDone:
+      (f.status as { statusCategory?: { key?: string } } | null)?.statusCategory?.key === "done",
+    statusCategoryColor:
+      (f.status as { statusCategory?: { colorName?: string } } | null)?.statusCategory?.colorName ??
+      null,
+    timeEstimate: (allFields["timeoriginalestimate"] as number | null) ?? null,
+    timeSpent: (allFields["timespent"] as number | null) ?? null,
+    description: allFields["description"] ?? null,
+    // Consumer-mapped fields spread on top
+    ...extracted,
     deleted: false,
     created: f.created ? new Date(f.created) : null,
     updated: f.updated ? new Date(f.updated) : null,
@@ -414,12 +581,22 @@ function apiIssueToNewIssue(issue: Version3Models.Issue): NewIssue {
   };
 }
 
-function apiCommentToNewComment(c: Version3Models.Comment, issueId: string): NewComment {
+function apiCommentToNewComment(
+  c: Version3Models.Comment,
+  issueId: string,
+  issueKey?: string,
+): NewComment {
   return {
     id: c.id ?? "",
     issueId,
+    issueKey: issueKey ?? null,
     author: c.author?.accountId ?? null,
-    body: typeof c.body === "string" ? c.body : JSON.stringify(c.body ?? null),
+    authorAccountId: c.author?.accountId ?? null,
+    authorName: c.author?.displayName ?? null,
+    authorAvatar: c.author?.avatarUrls?.["48x48"] ?? null,
+    // Body may be an ADF object or a plain string — store as-is for jsonb
+    body: c.body ?? null,
+    jsdPublic: (c as unknown as { jsdPublic?: boolean }).jsdPublic ?? true,
     deleted: false,
     created: c.created ? new Date(c.created) : null,
     updated: c.updated ? new Date(c.updated) : null,
@@ -447,20 +624,37 @@ function apiWorklogToNewWorklog(w: Version3Models.Worklog, issueId: string): New
 // Mapping: Webhook payloads → DB rows
 // ---------------------------------------------------------------------------
 
-function webhookIssueToNewIssue(issue: JiraIssuePayload): NewIssue {
+function webhookIssueToNewIssue(
+  issue: JiraIssuePayload,
+  mappings?: CustomFieldMapping[],
+): NewIssue {
   const f = issue.fields;
+
+  // Apply consumer-configured mappings first
+  const { extracted, consumedIds } = mappings?.length
+    ? applyCustomFieldMappings(f as Record<string, unknown>, mappings)
+    : { extracted: {}, consumedIds: new Set<string>() };
+
+  const builtinExclusions = new Set(["customfield_10014", "customfield_10020"]);
+
   const customFields: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(f)) {
-    if (k.startsWith("customfield_") && k !== "customfield_10014" && k !== "customfield_10020") {
+    if (k.startsWith("customfield_") && !builtinExclusions.has(k) && !consumedIds.has(k)) {
       customFields[k] = v;
     }
   }
+
   const sprint = (f.customfield_10020 ?? [])[0];
+  const status = f.status as {
+    name?: string;
+    statusCategory?: { key?: string; colorName?: string };
+  } | null;
+
   return {
     id: issue.id,
     key: issue.key,
     summary: (f.summary as string | null) ?? null,
-    status: f.status?.name ?? null,
+    status: status?.name ?? null,
     issueType: f.issuetype?.name ?? null,
     priority: f.priority?.name ?? null,
     assignee: f.assignee?.accountId ?? null,
@@ -472,6 +666,15 @@ function webhookIssueToNewIssue(issue: JiraIssuePayload): NewIssue {
     labels: (f.labels as string[] | undefined) ?? null,
     components: (f.components as Array<{ id: string; name: string }> | undefined) ?? null,
     customFields: Object.keys(customFields).length > 0 ? customFields : null,
+    // Always-extracted extended fields
+    parentKey: f.parent?.key ?? null,
+    isDone: status?.statusCategory?.key === "done",
+    statusCategoryColor: status?.statusCategory?.colorName ?? null,
+    timeEstimate: (f["timeoriginalestimate"] as number | null) ?? null,
+    timeSpent: (f["timespent"] as number | null) ?? null,
+    description: (f["description"] as object | null) ?? null,
+    // Consumer-mapped fields spread on top
+    ...extracted,
     deleted: false,
     created: f.created ? new Date(f.created as string) : null,
     updated: f.updated ? new Date(f.updated as string) : null,
@@ -483,8 +686,16 @@ function webhookCommentToNewComment(c: JiraCommentPayload): NewComment {
   return {
     id: c.id ?? "",
     issueId: c.issueId ?? "",
+    issueKey: (c as unknown as { issueKey?: string }).issueKey ?? null,
     author: c.author?.accountId ?? null,
-    body: typeof c.body === "string" ? c.body : JSON.stringify(c.body ?? null),
+    authorAccountId: c.author?.accountId ?? null,
+    authorName: c.author?.displayName ?? null,
+    authorAvatar:
+      (c.author as unknown as { avatarUrls?: Record<string, string> })?.avatarUrls?.["48x48"] ??
+      null,
+    // Body may be an ADF object or a plain string — store as-is for jsonb
+    body: c.body ?? null,
+    jsdPublic: (c as unknown as { jsdPublic?: boolean }).jsdPublic ?? true,
     deleted: false,
     created: c.created ? new Date(c.created as string) : null,
     updated: c.updated ? new Date(c.updated as string) : null,
@@ -525,4 +736,4 @@ function extractProjectIds(rawIssues: JiraIssuePayload[]): string[] {
   return [...keys];
 }
 
-export type { Issue, Comment, Worklog, User, Project };
+export type { Issue, Comment, Worklog, User, Project, Sprint, Organization, IssueOrganization };

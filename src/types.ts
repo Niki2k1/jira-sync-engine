@@ -1,5 +1,28 @@
 import type { PoolConfig } from "pg";
 
+/**
+ * Built-in extractor strategies for common Jira field shapes:
+ * - 'direct'    — use the raw value as-is (strings, numbers, booleans)
+ * - 'value'     — extract `.value` from a Jira option object `{ value: string }`
+ * - 'accountId' — extract `.accountId` from a Jira user object
+ */
+export type BuiltinExtractor = "direct" | "value" | "accountId";
+
+/**
+ * Maps a Jira custom field ID to a canonical column name in the issues table.
+ * Different Jira instances use different IDs for the same logical field; this
+ * mapping lets each deployment configure its own IDs while targeting the same
+ * stable column names.
+ */
+export type CustomFieldMapping = {
+  /** Jira field key, e.g. "customfield_10108" */
+  jiraFieldId: string;
+  /** Target column on the issues table, e.g. "impact" */
+  column: string;
+  /** How to extract a scalar value from the raw Jira field payload */
+  extract: BuiltinExtractor | ((raw: unknown) => unknown);
+};
+
 export type JiraSyncConfig = {
   jiraHost: string; // e.g. "mycompany.atlassian.net"
   jiraEmail: string;
@@ -10,6 +33,19 @@ export type JiraSyncConfig = {
   schema?: string; // DB schema name, default: 'jira'
   maxPostgresConnections?: number; // default: 10
   backfillRelatedEntities?: boolean; // auto-ensure FK parents exist, default: true
+  /**
+   * Maps Jira custom field IDs to canonical issue columns.
+   * Fields listed here are extracted into their own columns; all other
+   * customfield_* keys fall through to the `custom_fields` JSONB bag.
+   */
+  customFieldMappings?: CustomFieldMapping[];
+  /**
+   * Additional Jira field names to include in JQL fetch requests beyond the
+   * built-in set. Ignored when `customFieldMappings` is not provided (in which
+   * case `*all` is used). Any `jiraFieldId` values in `customFieldMappings`
+   * are automatically included.
+   */
+  additionalJqlFields?: string[];
   logger?: {
     debug: (obj: unknown, msg?: string) => void;
     error: (obj: unknown, msg?: string) => void;
