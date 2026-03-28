@@ -1,7 +1,9 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { eq } from "drizzle-orm";
+import { drizzle } from "drizzle-orm/node-postgres";
 import { Version3Client } from "jira.js";
 import type { Version3Models } from "jira.js/version3";
+import { Pool } from "pg";
 import { DatabaseClient } from "./database/client.ts";
 import { applyCustomFieldMappings, buildJqlFields } from "./fieldExtractors.ts";
 import {
@@ -50,6 +52,7 @@ export class JiraSync {
   readonly config: JiraSyncConfig;
   readonly client: Version3Client;
   readonly db: DatabaseClient;
+  private pool: Pool | null = null;
 
   constructor(config: JiraSyncConfig) {
     this.config = config;
@@ -62,12 +65,18 @@ export class JiraSync {
         },
       },
     });
-    const databaseUrl = config.databaseUrl ?? process.env.DATABASE_URL ?? "";
-    this.db = new DatabaseClient(databaseUrl, config.maxPostgresConnections);
+    if (config.db) {
+      this.db = new DatabaseClient(config.db);
+    } else {
+      const databaseUrl = config.databaseUrl ?? process.env.DATABASE_URL ?? "";
+      this.pool = new Pool({ connectionString: databaseUrl, max: config.maxPostgresConnections });
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      this.db = new DatabaseClient(drizzle({ client: this.pool }) as any);
+    }
   }
 
   async close(): Promise<void> {
-    await this.db.end();
+    await this.pool?.end();
   }
 
   // ---------------------------------------------------------------------------

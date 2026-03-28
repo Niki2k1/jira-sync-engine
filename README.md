@@ -5,22 +5,29 @@ Syncs Jira Cloud data (issues, comments, worklogs) into PostgreSQL. Supports rea
 ## Installation
 
 ```bash
-npm install jira-sync-engine pg
+npm install jira-sync-engine drizzle-orm
 ```
+
+You also need a PostgreSQL driver that drizzle supports — e.g. `pg`, `postgres`, `@neondatabase/serverless`, etc.
 
 ## Quick start
 
+Pass your existing drizzle instance so the library shares your connection pool and credentials:
+
 ```ts
+import { drizzle } from "drizzle-orm/node-postgres"; // or postgres-js, neon, etc.
 import { JiraSync, runMigrations } from "jira-sync-engine";
 
+const db = drizzle({ connection: process.env.DATABASE_URL });
+
 // Run once to create the `jira` schema and tables
-await runMigrations(process.env.DATABASE_URL);
+await runMigrations(db);
 
 const sync = new JiraSync({
   jiraHost: "mycompany.atlassian.net",
   jiraEmail: "you@example.com",
   jiraApiToken: process.env.JIRA_API_TOKEN,
-  databaseUrl: process.env.DATABASE_URL,
+  db,
 });
 
 // Backfill issues updated in the last 7 days
@@ -41,8 +48,9 @@ type JiraSyncConfig = {
   jiraEmail: string;
   jiraApiToken: string;
   jiraWebhookSecret?: string; // required for webhook verification
-  databaseUrl?: string;
-  maxPostgresConnections?: number; // default: 10
+  db?: PgAsyncDatabase; // your drizzle instance (any PostgreSQL driver)
+  databaseUrl?: string; // fallback when `db` is not provided
+  maxPostgresConnections?: number; // default: 10; ignored when `db` is provided
   backfillRelatedEntities?: boolean; // auto-upsert FK parents (users/projects), default: true
   customFieldMappings?: CustomFieldMapping[]; // see "Custom fields" below
   additionalJqlFields?: string[]; // extra Jira fields to fetch alongside mapped ones
@@ -98,13 +106,13 @@ For anything more complex, pass a function `(raw: unknown) => unknown`.
 ### Example
 
 ```ts
-import { JiraSync, runMigrations } from "jira-sync-engine";
+import { JiraSync } from "jira-sync-engine";
 
 const sync = new JiraSync({
   jiraHost: "mycompany.atlassian.net",
   jiraEmail: "you@example.com",
   jiraApiToken: process.env.JIRA_API_TOKEN,
-  databaseUrl: process.env.DATABASE_URL,
+  db,
   customFieldMappings: [
     // "impact" is a plain text field on this instance
     { jiraFieldId: "customfield_10108", column: "impact", extract: "direct" },
@@ -149,10 +157,9 @@ The following columns on `issues` are always populated from standard Jira fields
 
 ## Querying synced data
 
-The Drizzle schema tables are exported so you can query with your own Drizzle instance:
+The Drizzle schema tables are exported so you can query with your own drizzle instance:
 
 ```ts
-import { drizzle } from "drizzle-orm/node-postgres";
 import {
   issues,
   comments,
@@ -163,8 +170,7 @@ import {
 } from "jira-sync-engine";
 import { eq } from "drizzle-orm";
 
-const db = drizzle(pool);
-
+// `db` is the same instance you passed to JiraSync / runMigrations
 const openIssues = await db.select().from(issues).where(eq(issues.status, "In Progress"));
 
 const issueComments = await db.select().from(comments).where(eq(comments.issueId, "10001"));

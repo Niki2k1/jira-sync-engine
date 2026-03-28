@@ -1,19 +1,14 @@
-import { drizzle } from "drizzle-orm/node-postgres";
-import { migrate } from "drizzle-orm/node-postgres/migrator";
-import { Pool } from "pg";
+import { readMigrationFiles } from "drizzle-orm/migrator";
+import { migrate } from "drizzle-orm/pg-core/async";
+import type { PgAsyncDatabase } from "drizzle-orm/pg-core/async";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
-export async function runMigrations(databaseUrl: string): Promise<void> {
-  const pool = new Pool({ connectionString: databaseUrl });
-  const db = drizzle({ client: pool });
-  try {
-    await migrate(db, {
-      migrationsFolder: join(__dirname, "../../drizzle"),
-    });
-  } finally {
-    await pool.end();
-  }
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export async function runMigrations(db: PgAsyncDatabase<any, any, any, any>): Promise<void> {
+  const migrationsFolder = join(__dirname, "../drizzle");
+  const migrations = readMigrationFiles({ migrationsFolder });
+  await migrate(migrations, db, { migrationsFolder });
 }

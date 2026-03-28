@@ -1,28 +1,18 @@
 import { inArray, isNull, lt, or, sql } from "drizzle-orm";
 import type { PgColumn, PgTable } from "drizzle-orm/pg-core";
-import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
-import { Pool } from "pg";
+import type { PgAsyncDatabase } from "drizzle-orm/pg-core/async";
 
 const CHUNK_SIZE = 250;
 const MAX_PARALLEL_QUERIES = 5;
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-type AnyDB = NodePgDatabase<any>;
+type AnyDB = PgAsyncDatabase<any, any, any, any>;
 
 export class DatabaseClient {
   readonly db: AnyDB;
-  private pool: Pool;
 
-  constructor(connectionString: string, maxConnections = 10) {
-    this.pool = new Pool({
-      connectionString,
-      max: maxConnections,
-    });
-    this.db = drizzle({ client: this.pool }) as AnyDB;
-  }
-
-  async end(): Promise<void> {
-    await this.pool.end();
+  constructor(db: AnyDB) {
+    this.db = db;
   }
 
   async upsertMany<T extends Record<string, unknown>>(

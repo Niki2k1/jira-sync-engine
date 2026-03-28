@@ -11,6 +11,8 @@
  *   DATABASE_URL     e.g. postgresql://user:pass@localhost:5432/mydb
  */
 
+import { drizzle } from "drizzle-orm/node-postgres";
+import { Pool } from "pg";
 import { JiraSync } from "./src/index.ts";
 import { runMigrations } from "./src/database/migrate.ts";
 
@@ -20,20 +22,23 @@ if (!JIRA_HOST || !JIRA_EMAIL || !JIRA_API_TOKEN || !DATABASE_URL) {
   throw new Error("Missing required env vars: JIRA_HOST, JIRA_EMAIL, JIRA_API_TOKEN, DATABASE_URL");
 }
 
+const pool = new Pool({ connectionString: DATABASE_URL });
+const db = drizzle({ client: pool });
+
+console.log("Running migrations…");
+await runMigrations(db);
+
 const sync = new JiraSync({
   jiraHost: JIRA_HOST.replace(/^https?:\/\//, ""),
   jiraEmail: JIRA_EMAIL,
   jiraApiToken: JIRA_API_TOKEN,
-  databaseUrl: DATABASE_URL,
+  db,
   backfillRelatedEntities: false,
   logger: {
     debug: (obj, msg) => console.log("[debug]", msg ?? "", obj),
     error: (obj, msg) => console.error("[error]", msg ?? "", obj),
   },
 });
-
-console.log("Running migrations…");
-await runMigrations(DATABASE_URL);
 
 console.log("Starting backfill (last 7 days)…");
 const result = await sync.syncBackfill({

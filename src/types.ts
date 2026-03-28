@@ -1,4 +1,5 @@
 import type { PoolConfig } from "pg";
+import type { PgAsyncDatabase } from "drizzle-orm/pg-core/async";
 
 /**
  * Built-in extractor strategies for common Jira field shapes:
@@ -28,10 +29,12 @@ export type JiraSyncConfig = {
   jiraEmail: string;
   jiraApiToken: string;
   jiraWebhookSecret?: string;
-  databaseUrl?: string;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  db?: PgAsyncDatabase<any, any, any, any>; // pass your existing drizzle instance
+  databaseUrl?: string; // used only when `db` is not provided
   poolConfig?: PoolConfig;
   schema?: string; // DB schema name, default: 'jira'
-  maxPostgresConnections?: number; // default: 10
+  maxPostgresConnections?: number; // default: 10; ignored when `db` is provided
   backfillRelatedEntities?: boolean; // auto-ensure FK parents exist, default: true
   /**
    * Maps Jira custom field IDs to canonical issue columns.
