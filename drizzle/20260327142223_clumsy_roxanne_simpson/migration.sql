@@ -1,4 +1,5 @@
-CREATE SCHEMA "jira";
+CREATE SCHEMA IF NOT EXISTS "jira";
+
 --> statement-breakpoint
 CREATE TABLE "jira"."comments" (
 	"id" text PRIMARY KEY,
@@ -11,16 +12,24 @@ CREATE TABLE "jira"."comments" (
 	"body" jsonb,
 	"jsd_public" boolean DEFAULT true NOT NULL,
 	"deleted" boolean DEFAULT false,
-	"created" timestamp with time zone,
-	"updated" timestamp with time zone,
-	"last_synced_at" timestamp with time zone
+	"created" timestamp
+	with
+		time zone,
+		"updated" timestamp
+	with
+		time zone,
+		"last_synced_at" timestamp
+	with
+		time zone
 );
+
 --> statement-breakpoint
 CREATE TABLE "jira"."issue_organizations" (
 	"issue_key" text,
 	"organization_id" integer,
-	CONSTRAINT "issue_organizations_pkey" PRIMARY KEY("issue_key","organization_id")
+	CONSTRAINT "issue_organizations_pkey" PRIMARY KEY ("issue_key", "organization_id")
 );
+
 --> statement-breakpoint
 CREATE TABLE "jira"."issues" (
 	"id" text PRIMARY KEY,
@@ -53,23 +62,34 @@ CREATE TABLE "jira"."issues" (
 	"status_category_color" text,
 	"description" jsonb,
 	"deleted" boolean DEFAULT false,
-	"created" timestamp with time zone,
-	"updated" timestamp with time zone,
-	"last_synced_at" timestamp with time zone
+	"created" timestamp
+	with
+		time zone,
+		"updated" timestamp
+	with
+		time zone,
+		"last_synced_at" timestamp
+	with
+		time zone
 );
+
 --> statement-breakpoint
 CREATE TABLE "jira"."organizations" (
 	"jira_id" integer PRIMARY KEY,
 	"name" text NOT NULL
 );
+
 --> statement-breakpoint
 CREATE TABLE "jira"."projects" (
 	"id" text PRIMARY KEY,
 	"key" text NOT NULL,
 	"name" text,
 	"project_type" text,
-	"last_synced_at" timestamp with time zone
+	"last_synced_at" timestamp
+	with
+		time zone
 );
+
 --> statement-breakpoint
 CREATE TABLE "jira"."sprints" (
 	"jira_id" integer PRIMARY KEY,
@@ -77,14 +97,18 @@ CREATE TABLE "jira"."sprints" (
 	"state" text NOT NULL,
 	"board_id" integer
 );
+
 --> statement-breakpoint
 CREATE TABLE "jira"."users" (
 	"account_id" text PRIMARY KEY,
 	"display_name" text,
 	"email" text,
 	"avatar_url" text,
-	"last_synced_at" timestamp with time zone
+	"last_synced_at" timestamp
+	with
+		time zone
 );
+
 --> statement-breakpoint
 CREATE TABLE "jira"."worklogs" (
 	"id" text PRIMARY KEY,
@@ -92,13 +116,26 @@ CREATE TABLE "jira"."worklogs" (
 	"author" text,
 	"comment" text,
 	"time_spent_seconds" integer,
-	"started" timestamp with time zone,
-	"deleted" boolean DEFAULT false,
-	"created" timestamp with time zone,
-	"updated" timestamp with time zone,
-	"last_synced_at" timestamp with time zone
+	"started" timestamp
+	with
+		time zone,
+		"deleted" boolean DEFAULT false,
+		"created" timestamp
+	with
+		time zone,
+		"updated" timestamp
+	with
+		time zone,
+		"last_synced_at" timestamp
+	with
+		time zone
 );
+
 --> statement-breakpoint
-CREATE INDEX "issue_organizations_org_id_idx" ON "jira"."issue_organizations" ("organization_id");--> statement-breakpoint
-ALTER TABLE "jira"."issue_organizations" ADD CONSTRAINT "issue_organizations_issue_key_issues_key_fkey" FOREIGN KEY ("issue_key") REFERENCES "jira"."issues"("key") ON DELETE CASCADE;--> statement-breakpoint
-ALTER TABLE "jira"."issue_organizations" ADD CONSTRAINT "issue_organizations_organization_id_organizations_jira_id_fkey" FOREIGN KEY ("organization_id") REFERENCES "jira"."organizations"("jira_id");
+CREATE INDEX "issue_organizations_org_id_idx" ON "jira"."issue_organizations" ("organization_id");
+
+--> statement-breakpoint
+ALTER TABLE "jira"."issue_organizations" ADD CONSTRAINT "issue_organizations_issue_key_issues_key_fkey" FOREIGN KEY ("issue_key") REFERENCES "jira"."issues" ("key") ON DELETE CASCADE;
+
+--> statement-breakpoint
+ALTER TABLE "jira"."issue_organizations" ADD CONSTRAINT "issue_organizations_organization_id_organizations_jira_id_fkey" FOREIGN KEY ("organization_id") REFERENCES "jira"."organizations" ("jira_id");

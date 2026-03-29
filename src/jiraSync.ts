@@ -4,7 +4,7 @@ import { drizzle } from "drizzle-orm/node-postgres";
 import { Version3Client } from "jira.js";
 import type { Version3Models } from "jira.js/version3";
 import { Pool } from "pg";
-import { DatabaseClient } from "./database/client.ts";
+import { chunkArray, DatabaseClient } from "./database/client.ts";
 import { applyCustomFieldMappings, buildJqlFields } from "./fieldExtractors.ts";
 import {
   comments,
@@ -46,7 +46,8 @@ import type {
   SyncResult,
 } from "./types.ts";
 
-const DEFAULT_MAX_RESULTS = 100;
+const DEFAULT_MAX_RESULTS = 1000;
+const CONCURRENT_ISSUE_SYNCS = 10;
 
 export class JiraSync {
   readonly config: JiraSyncConfig;
@@ -171,6 +172,22 @@ export class JiraSync {
           nextPageToken,
         });
         const rawIssues = page.issues ?? [];
+        if (this.config.backfillRelatedEntities ?? true) {
+          const userIds = rawIssues.flatMap(
+            (i) =>
+              [i.fields.assignee?.accountId, i.fields.reporter?.accountId].filter(
+                Boolean,
+              ) as string[],
+          );
+          const projectKeys = [
+            ...new Set(
+              rawIssues
+                .map((i) => (i.fields as Record<string, any>)["project"]?.key)
+                .filter(Boolean) as string[],
+            ),
+          ];
+          await Promise.all([this.backfillUsers(userIds), this.backfillProjects(projectKeys)]);
+        }
         await this.upsertSprintsFromApiIssues(rawIssues);
         const rows = rawIssues.map((i) => apiIssueToNewIssue(i, this.config.customFieldMappings));
         await this.db.upsertManyWithTimestampProtection(
@@ -199,31 +216,37 @@ export class JiraSync {
 
     let synced = 0;
     let errors = 0;
-    for (const issueId of ids) {
-      try {
-        const result = await this.fetchAndUpsert(
-          (startAt) =>
-            this.client.issueComments.getComments({
-              issueIdOrKey: issueId,
-              startAt,
-              maxResults: DEFAULT_MAX_RESULTS,
+    for (const batch of chunkArray(ids, CONCURRENT_ISSUE_SYNCS)) {
+      const results = await Promise.allSettled(
+        batch.map((issueId) =>
+          this.fetchAndUpsert(
+            (startAt) =>
+              this.client.issueComments.getComments({
+                issueIdOrKey: issueId,
+                startAt,
+                maxResults: DEFAULT_MAX_RESULTS,
+              }),
+            async (page) => {
+              const raw = (page.comments ?? []).map((c) => apiCommentToNewComment(c, issueId));
+              await this.upsertCommentsRaw(raw, new Date());
+              return raw.length;
+            },
+            (page) => ({
+              startAt: (page.startAt ?? 0) + (page.comments?.length ?? 0),
+              total: page.total ?? 0,
+              count: page.comments?.length ?? 0,
             }),
-          async (page) => {
-            const raw = (page.comments ?? []).map((c) => apiCommentToNewComment(c, issueId));
-            await this.upsertCommentsRaw(raw, new Date());
-            return raw.length;
-          },
-          (page) => ({
-            startAt: (page.startAt ?? 0) + (page.comments?.length ?? 0),
-            total: page.total ?? 0,
-            count: page.comments?.length ?? 0,
-          }),
-        );
-        synced += result.synced;
-        errors += result.errors;
-      } catch (err) {
-        this.config.logger?.error({ issueId, err }, "Failed to sync comments");
-        errors++;
+          ),
+        ),
+      );
+      for (const r of results) {
+        if (r.status === "fulfilled") {
+          synced += r.value.synced;
+          errors += r.value.errors;
+        } else {
+          this.config.logger?.error({ err: r.reason }, "Failed to sync comments for issue");
+          errors++;
+        }
       }
     }
     return { synced, errors };
@@ -235,31 +258,37 @@ export class JiraSync {
 
     let synced = 0;
     let errors = 0;
-    for (const issueId of ids) {
-      try {
-        const result = await this.fetchAndUpsert(
-          (startAt) =>
-            this.client.issueWorklogs.getIssueWorklog({
-              issueIdOrKey: issueId,
-              startAt,
-              maxResults: DEFAULT_MAX_RESULTS,
+    for (const batch of chunkArray(ids, CONCURRENT_ISSUE_SYNCS)) {
+      const results = await Promise.allSettled(
+        batch.map((issueId) =>
+          this.fetchAndUpsert(
+            (startAt) =>
+              this.client.issueWorklogs.getIssueWorklog({
+                issueIdOrKey: issueId,
+                startAt,
+                maxResults: DEFAULT_MAX_RESULTS,
+              }),
+            async (page) => {
+              const raw = (page.worklogs ?? []).map((w) => apiWorklogToNewWorklog(w, issueId));
+              await this.upsertWorklogsRaw(raw, new Date());
+              return raw.length;
+            },
+            (page) => ({
+              startAt: (page.startAt ?? 0) + (page.worklogs?.length ?? 0),
+              total: page.total ?? 0,
+              count: page.worklogs?.length ?? 0,
             }),
-          async (page) => {
-            const raw = (page.worklogs ?? []).map((w) => apiWorklogToNewWorklog(w, issueId));
-            await this.upsertWorklogsRaw(raw, new Date());
-            return raw.length;
-          },
-          (page) => ({
-            startAt: (page.startAt ?? 0) + (page.worklogs?.length ?? 0),
-            total: page.total ?? 0,
-            count: page.worklogs?.length ?? 0,
-          }),
-        );
-        synced += result.synced;
-        errors += result.errors;
-      } catch (err) {
-        this.config.logger?.error({ issueId, err }, "Failed to sync worklogs");
-        errors++;
+          ),
+        ),
+      );
+      for (const r of results) {
+        if (r.status === "fulfilled") {
+          synced += r.value.synced;
+          errors += r.value.errors;
+        } else {
+          this.config.logger?.error({ err: r.reason }, "Failed to sync worklogs for issue");
+          errors++;
+        }
       }
     }
     return { synced, errors };
@@ -400,26 +429,31 @@ export class JiraSync {
 
   private async upsertSprintsFromApiIssues(rawIssues: Version3Models.Issue[]): Promise<void> {
     const sprintField = this.sprintFieldId() ?? "customfield_10020";
-    const rows: NewSprint[] = [];
+    const seen = new Map<number, NewSprint>();
     for (const issue of rawIssues) {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
       const sprintArr = (issue.fields as Record<string, any>)[sprintField];
       if (Array.isArray(sprintArr)) {
         for (const s of sprintArr) {
           if (s?.id != null && s?.name != null && s?.state != null) {
-            rows.push({ jiraId: s.id, name: s.name, state: s.state, boardId: s.boardId ?? null });
+            seen.set(s.id, {
+              jiraId: s.id,
+              name: s.name,
+              state: s.state,
+              boardId: s.boardId ?? null,
+            });
           }
         }
       }
     }
-    if (rows.length > 0) {
-      await this.db.upsertMany(rows, sprints, sprints.jiraId);
+    if (seen.size > 0) {
+      await this.db.upsertMany([...seen.values()], sprints, sprints.jiraId);
     }
   }
 
   private async upsertSprintsFromWebhookIssues(rawIssues: JiraIssuePayload[]): Promise<void> {
     const sprintField = this.sprintFieldId() ?? "customfield_10020";
-    const rows: NewSprint[] = [];
+    const seen = new Map<number, NewSprint>();
     for (const issue of rawIssues) {
       const sprintArr = issue.fields[sprintField] as
         | Array<{ id: number; name: string; state: string; boardId?: number }>
@@ -428,13 +462,18 @@ export class JiraSync {
       if (Array.isArray(sprintArr)) {
         for (const s of sprintArr) {
           if (s?.id != null && s?.name != null && s?.state != null) {
-            rows.push({ jiraId: s.id, name: s.name, state: s.state, boardId: s.boardId ?? null });
+            seen.set(s.id, {
+              jiraId: s.id,
+              name: s.name,
+              state: s.state,
+              boardId: s.boardId ?? null,
+            });
           }
         }
       }
     }
-    if (rows.length > 0) {
-      await this.db.upsertMany(rows, sprints, sprints.jiraId);
+    if (seen.size > 0) {
+      await this.db.upsertMany([...seen.values()], sprints, sprints.jiraId);
     }
   }
 
@@ -483,8 +522,9 @@ export class JiraSync {
     orgRows: NewOrganization[],
     joinRows: NewIssueOrganization[],
   ): Promise<void> {
-    if (orgRows.length > 0) {
-      await this.db.upsertMany(orgRows, organizations, organizations.jiraId);
+    const uniqueOrgs = [...new Map(orgRows.map((o) => [o.jiraId, o])).values()];
+    if (uniqueOrgs.length > 0) {
+      await this.db.upsertMany(uniqueOrgs, organizations, organizations.jiraId);
     }
     const issueKeys = [...new Set(joinRows.map((r) => r.issueKey))];
     for (const key of issueKeys) {

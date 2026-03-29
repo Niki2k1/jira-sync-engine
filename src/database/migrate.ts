@@ -10,5 +10,9 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 export async function runMigrations(db: PgAsyncDatabase<any, any, any, any>): Promise<void> {
   const migrationsFolder = join(__dirname, "../drizzle");
   const migrations = readMigrationFiles({ migrationsFolder });
-  await migrate(migrations, db, { migrationsFolder });
+  await migrate(migrations, db, {
+    migrationsFolder,
+    migrationsSchema: "jira",
+    migrationsTable: "__jira_migrations",
+  });
 }
