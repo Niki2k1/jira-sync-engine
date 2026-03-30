@@ -54,6 +54,8 @@ export function buildJqlFields(
     "updated",
     "timespent",
     "timeoriginalestimate",
+    "attachment",
+    "resolution",
   ];
 
   if (!mappings || mappings.length === 0) {

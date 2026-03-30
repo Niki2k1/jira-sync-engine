@@ -1,0 +1,1 @@
+ALTER TABLE "jira"."issues" ADD COLUMN "resolution" text;

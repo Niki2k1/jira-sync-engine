@@ -30,6 +30,7 @@ export const issues = jiraSchema.table("issues", {
   timeEstimate: integer("time_estimate"), // seconds
   timeSpent: integer("time_spent"), // seconds
   parentKey: text("parent_key"), // e.g. "AFS-10"
+  resolution: text("resolution"),
   isDone: boolean("is_done").notNull().default(false),
   statusCategoryColor: text("status_category_color"), // e.g. "green", "blue-grey"
   description: jsonb("description"), // Atlassian Document Format (ADF)

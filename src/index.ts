@@ -10,6 +10,7 @@ export type {
 export type {
   JiraWebhookEvent,
   JiraIssuePayload,
+  JiraAttachmentPayload,
   JiraCommentPayload,
   JiraWorklogPayload,
 } from "./types.ts";

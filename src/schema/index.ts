@@ -22,3 +22,6 @@ export type { Organization, NewOrganization } from "./organizations.ts";
 
 export { issueOrganizations } from "./issueOrganizations.ts";
 export type { IssueOrganization, NewIssueOrganization } from "./issueOrganizations.ts";
+
+export { attachments } from "./attachments.ts";
+export type { Attachment, NewAttachment } from "./attachments.ts";

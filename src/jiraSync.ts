@@ -7,6 +7,7 @@ import { Pool } from "pg";
 import { chunkArray, DatabaseClient } from "./database/client.ts";
 import { applyCustomFieldMappings, buildJqlFields } from "./fieldExtractors.ts";
 import {
+  attachments,
   comments,
   issueOrganizations,
   issues,
@@ -20,6 +21,7 @@ import type {
   Comment,
   Issue,
   IssueOrganization,
+  NewAttachment,
   NewComment,
   NewIssue,
   NewIssueOrganization,
@@ -198,6 +200,7 @@ export class JiraSync {
           new Date(),
         );
         await this.upsertOrganizationsFromApiIssues(rawIssues);
+        await this.upsertAttachmentsFromApiIssues(rawIssues, new Date());
         synced += rows.length;
         nextPageToken = page.nextPageToken;
         if (rows.length === 0) break;
@@ -325,6 +328,7 @@ export class JiraSync {
     )) as Issue[];
 
     await this.upsertOrganizationsFromWebhookIssues(rawIssues);
+    await this.upsertAttachmentsFromWebhookIssues(rawIssues, timestamp);
 
     return result;
   }
@@ -371,6 +375,82 @@ export class JiraSync {
       worklogs.lastSyncedAt,
       timestamp,
     ) as Promise<Worklog[]>;
+  }
+
+  private async upsertAttachmentsFromApiIssues(
+    rawIssues: Version3Models.Issue[],
+    timestamp: Date,
+  ): Promise<void> {
+    const rows: NewAttachment[] = [];
+    for (const issue of rawIssues) {
+      const attachmentList = (issue.fields as Record<string, any>)["attachment"] as
+        | any[]
+        | undefined;
+      if (!attachmentList?.length) continue;
+      for (const a of attachmentList) {
+        rows.push({
+          id: String(a.id),
+          issueId: issue.id,
+          issueKey: issue.key ?? null,
+          filename: a.filename ?? null,
+          mimeType: a.mimeType ?? null,
+          size: a.size ?? null,
+          authorAccountId: a.author?.accountId ?? null,
+          authorName: a.author?.displayName ?? null,
+          contentUrl: a.content ?? null,
+          thumbnailUrl: a.thumbnail ?? null,
+          deleted: false,
+          created: a.created ? new Date(a.created) : null,
+          lastSyncedAt: null,
+        });
+      }
+    }
+    if (rows.length > 0) {
+      await this.db.upsertManyWithTimestampProtection(
+        rows,
+        attachments,
+        attachments.id,
+        attachments.lastSyncedAt,
+        timestamp,
+      );
+    }
+  }
+
+  private async upsertAttachmentsFromWebhookIssues(
+    rawIssues: JiraIssuePayload[],
+    timestamp: Date,
+  ): Promise<void> {
+    const rows: NewAttachment[] = [];
+    for (const issue of rawIssues) {
+      const attachmentList = issue.fields.attachment;
+      if (!attachmentList?.length) continue;
+      for (const a of attachmentList) {
+        rows.push({
+          id: String(a.id),
+          issueId: issue.id,
+          issueKey: issue.key ?? null,
+          filename: a.filename ?? null,
+          mimeType: a.mimeType ?? null,
+          size: a.size ?? null,
+          authorAccountId: a.author?.accountId ?? null,
+          authorName: a.author?.displayName ?? null,
+          contentUrl: a.content ?? null,
+          thumbnailUrl: a.thumbnail ?? null,
+          deleted: false,
+          created: a.created ? new Date(a.created) : null,
+          lastSyncedAt: null,
+        });
+      }
+    }
+    if (rows.length > 0) {
+      await this.db.upsertManyWithTimestampProtection(
+        rows,
+        attachments,
+        attachments.id,
+        attachments.lastSyncedAt,
+        timestamp,
+      );
+    }
   }
 
   private async backfillUsers(accountIds: string[]): Promise<void> {
@@ -427,6 +507,18 @@ export class JiraSync {
     return this.config.customFieldMappings?.find((m) => m.column === "_organizations")?.jiraFieldId;
   }
 
+  private static extractSprintRecord(s: Record<string, unknown>): NewSprint {
+    return {
+      jiraId: s.id as number,
+      name: s.name as string,
+      state: s.state as string,
+      boardId: (s.boardId as number) ?? null,
+      startDate: s.startDate ? new Date(s.startDate as string) : null,
+      endDate: s.endDate ? new Date(s.endDate as string) : null,
+      goal: (s.goal as string) ?? null,
+    };
+  }
+
   private async upsertSprintsFromApiIssues(rawIssues: Version3Models.Issue[]): Promise<void> {
     const sprintField = this.sprintFieldId() ?? "customfield_10020";
     const seen = new Map<number, NewSprint>();
@@ -436,12 +528,7 @@ export class JiraSync {
       if (Array.isArray(sprintArr)) {
         for (const s of sprintArr) {
           if (s?.id != null && s?.name != null && s?.state != null) {
-            seen.set(s.id, {
-              jiraId: s.id,
-              name: s.name,
-              state: s.state,
-              boardId: s.boardId ?? null,
-            });
+            seen.set(s.id, JiraSync.extractSprintRecord(s));
           }
         }
       }
@@ -456,18 +543,13 @@ export class JiraSync {
     const seen = new Map<number, NewSprint>();
     for (const issue of rawIssues) {
       const sprintArr = issue.fields[sprintField] as
-        | Array<{ id: number; name: string; state: string; boardId?: number }>
+        | Array<Record<string, unknown>>
         | null
         | undefined;
       if (Array.isArray(sprintArr)) {
         for (const s of sprintArr) {
           if (s?.id != null && s?.name != null && s?.state != null) {
-            seen.set(s.id, {
-              jiraId: s.id,
-              name: s.name,
-              state: s.state,
-              boardId: s.boardId ?? null,
-            });
+            seen.set(s.id as number, JiraSync.extractSprintRecord(s));
           }
         }
       }
@@ -613,6 +695,7 @@ function apiIssueToNewIssue(
     customFields: Object.keys(customFields).length > 0 ? customFields : null,
     // Always-extracted extended fields
     parentKey: (f.parent as { key?: string } | null)?.key ?? null,
+    resolution: (f.resolution as { name?: string } | null)?.name ?? null,
     isDone:
       (f.status as { statusCategory?: { key?: string } } | null)?.statusCategory?.key === "done",
     statusCategoryColor:
@@ -717,6 +800,7 @@ function webhookIssueToNewIssue(
     customFields: Object.keys(customFields).length > 0 ? customFields : null,
     // Always-extracted extended fields
     parentKey: f.parent?.key ?? null,
+    resolution: (f.resolution as { name?: string } | null)?.name ?? null,
     isDone: status?.statusCategory?.key === "done",
     statusCategoryColor: status?.statusCategory?.colorName ?? null,
     timeEstimate: (f["timeoriginalestimate"] as number | null) ?? null,

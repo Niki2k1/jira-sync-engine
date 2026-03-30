@@ -81,6 +81,17 @@ export type JiraWebhookEvent = {
   user?: JiraUserPayload;
 };
 
+export type JiraAttachmentPayload = {
+  id: string;
+  filename: string;
+  author: { accountId: string; displayName: string };
+  created: string;
+  size: number;
+  mimeType: string;
+  content: string;
+  thumbnail?: string;
+};
+
 export type JiraIssuePayload = {
   id: string;
   key: string;
@@ -103,6 +114,7 @@ export type JiraIssuePayload = {
     components?: Array<{ id: string; name: string }>;
     customfield_10014?: string | null; // epic link
     customfield_10020?: Array<{ id: number; name: string }> | null; // sprint
+    attachment?: JiraAttachmentPayload[];
     [key: string]: unknown;
   };
   changelog?: {

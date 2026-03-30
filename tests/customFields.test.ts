@@ -168,7 +168,17 @@ function makeIssueWithSprint(id: string, key: string): Version3Models.Issue {
       updated: "2024-03-27T00:00:00.000Z",
       labels: [],
       components: [],
-      customfield_10020: [{ id: 42, name: "Sprint One", state: "active", boardId: 7 }],
+      customfield_10020: [
+        {
+          id: 42,
+          name: "Sprint One",
+          state: "active",
+          boardId: 7,
+          startDate: "2026-03-24T00:00:00.000Z",
+          endDate: "2026-04-07T00:00:00.000Z",
+          goal: "Ship board feature",
+        },
+      ],
     },
   } as unknown as Version3Models.Issue;
 }
@@ -237,6 +247,9 @@ describe("sprint upsert during issue sync", () => {
     expect(sprintRows[0].name).toBe("Sprint One");
     expect(sprintRows[0].state).toBe("active");
     expect(sprintRows[0].boardId).toBe(7);
+    expect(sprintRows[0].startDate).toEqual(new Date("2026-03-24T00:00:00.000Z"));
+    expect(sprintRows[0].endDate).toEqual(new Date("2026-04-07T00:00:00.000Z"));
+    expect(sprintRows[0].goal).toBe("Ship board feature");
   });
 
   test("issue.isDone is false when status category is not done", async () => {
