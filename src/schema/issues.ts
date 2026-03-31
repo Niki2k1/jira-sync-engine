@@ -29,6 +29,7 @@ export const issues = jiraSchema.table("issues", {
   ownerId: text("owner_id"),
   timeEstimate: integer("time_estimate"), // seconds
   timeSpent: integer("time_spent"), // seconds
+  dueDate: text("due_date"), // ISO date string e.g. "2026-04-15"
   parentKey: text("parent_key"), // e.g. "AFS-10"
   resolution: text("resolution"),
   isDone: boolean("is_done").notNull().default(false),

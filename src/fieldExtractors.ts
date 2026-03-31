@@ -56,6 +56,7 @@ export function buildJqlFields(
     "timeoriginalestimate",
     "attachment",
     "resolution",
+    "duedate",
   ];
 
   if (!mappings || mappings.length === 0) {

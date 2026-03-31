@@ -1,0 +1,1 @@
+ALTER TABLE "jira"."issues" ADD COLUMN "due_date" text;

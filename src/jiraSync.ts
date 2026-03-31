@@ -694,6 +694,7 @@ function apiIssueToNewIssue(
     components: f.components?.map((c) => ({ id: c.id ?? "", name: c.name ?? "" })) ?? null,
     customFields: Object.keys(customFields).length > 0 ? customFields : null,
     // Always-extracted extended fields
+    dueDate: (allFields["duedate"] as string | null) ?? null,
     parentKey: (f.parent as { key?: string } | null)?.key ?? null,
     resolution: (f.resolution as { name?: string } | null)?.name ?? null,
     isDone:
@@ -799,6 +800,7 @@ function webhookIssueToNewIssue(
     components: (f.components as Array<{ id: string; name: string }> | undefined) ?? null,
     customFields: Object.keys(customFields).length > 0 ? customFields : null,
     // Always-extracted extended fields
+    dueDate: (f["duedate"] as string | null) ?? null,
     parentKey: f.parent?.key ?? null,
     resolution: (f.resolution as { name?: string } | null)?.name ?? null,
     isDone: status?.statusCategory?.key === "done",
