@@ -1,0 +1,1 @@
+ALTER TABLE "jira"."issue_organizations" DROP CONSTRAINT "issue_organizations_issue_key_issues_key_fkey", ADD CONSTRAINT "issue_organizations_issue_key_issues_key_fkey" FOREIGN KEY ("issue_key") REFERENCES "jira"."issues"("key") ON DELETE CASCADE ON UPDATE CASCADE;

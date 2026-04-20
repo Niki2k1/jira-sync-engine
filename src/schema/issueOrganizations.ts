@@ -9,7 +9,7 @@ export const issueOrganizations = jiraSchema.table(
   {
     issueKey: text("issue_key")
       .notNull()
-      .references(() => issues.key, { onDelete: "cascade" }),
+      .references(() => issues.key, { onDelete: "cascade", onUpdate: "cascade" }),
     organizationId: integer("organization_id")
       .notNull()
       .references(() => organizations.jiraId),

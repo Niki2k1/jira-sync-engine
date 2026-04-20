@@ -11,6 +11,7 @@ import {
   comments,
   issueOrganizations,
   issues,
+  issueSprints,
   organizations,
   projects,
   sprints,
@@ -25,6 +26,7 @@ import type {
   NewComment,
   NewIssue,
   NewIssueOrganization,
+  NewIssueSprint,
   NewOrganization,
   NewProject,
   NewSprint,
@@ -199,6 +201,7 @@ export class JiraSync {
           issues.lastSyncedAt,
           new Date(),
         );
+        await this.upsertIssueSprintsFromApiIssues(rawIssues);
         await this.upsertOrganizationsFromApiIssues(rawIssues);
         await this.upsertAttachmentsFromApiIssues(rawIssues, new Date());
         synced += rows.length;
@@ -327,6 +330,7 @@ export class JiraSync {
       timestamp,
     )) as Issue[];
 
+    await this.upsertIssueSprintsFromWebhookIssues(rawIssues);
     await this.upsertOrganizationsFromWebhookIssues(rawIssues);
     await this.upsertAttachmentsFromWebhookIssues(rawIssues, timestamp);
 
@@ -556,6 +560,73 @@ export class JiraSync {
     }
     if (seen.size > 0) {
       await this.db.upsertMany([...seen.values()], sprints, sprints.jiraId);
+    }
+  }
+
+  /**
+   * Sync the issue→sprint junction rows from API-shaped issues.
+   *
+   * Must be called *after* the issues themselves have been upserted, since
+   * `issue_sprints.issue_key` FKs to `issues.key`. Sprint *records* are
+   * upserted separately by {@link upsertSprintsFromApiIssues} (called earlier
+   * so the `issues.sprint_id` FK can resolve).
+   */
+  private async upsertIssueSprintsFromApiIssues(rawIssues: Version3Models.Issue[]): Promise<void> {
+    const sprintField = this.sprintFieldId() ?? "customfield_10020";
+    const joinRows: NewIssueSprint[] = [];
+    for (const issue of rawIssues) {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const sprintArr = (issue.fields as Record<string, any>)[sprintField];
+      if (Array.isArray(sprintArr)) {
+        for (const s of sprintArr) {
+          if (s?.id != null && s?.name != null && s?.state != null) {
+            joinRows.push({ issueKey: issue.key, sprintId: s.id });
+          }
+        }
+      }
+    }
+    await this.syncSprintJoinRows(
+      joinRows,
+      rawIssues.map((i) => i.key),
+    );
+  }
+
+  private async upsertIssueSprintsFromWebhookIssues(rawIssues: JiraIssuePayload[]): Promise<void> {
+    const sprintField = this.sprintFieldId() ?? "customfield_10020";
+    const joinRows: NewIssueSprint[] = [];
+    for (const issue of rawIssues) {
+      const sprintArr = issue.fields[sprintField] as
+        | Array<Record<string, unknown>>
+        | null
+        | undefined;
+      if (Array.isArray(sprintArr)) {
+        for (const s of sprintArr) {
+          if (s?.id != null && s?.name != null && s?.state != null) {
+            joinRows.push({ issueKey: issue.key, sprintId: s.id as number });
+          }
+        }
+      }
+    }
+    await this.syncSprintJoinRows(
+      joinRows,
+      rawIssues.map((i) => i.key),
+    );
+  }
+
+  /**
+   * Replace the issue→sprint membership for the given issues.
+   *
+   * Always called with the *full* list of issue keys we just processed (even
+   * those whose sprint array was empty), so that issues removed from every
+   * sprint correctly clear their junction rows.
+   */
+  private async syncSprintJoinRows(joinRows: NewIssueSprint[], issueKeys: string[]): Promise<void> {
+    const uniqueIssueKeys = [...new Set(issueKeys)];
+    for (const key of uniqueIssueKeys) {
+      await this.db.db.delete(issueSprints).where(eq(issueSprints.issueKey, key));
+    }
+    if (joinRows.length > 0) {
+      await this.db.db.insert(issueSprints).values(joinRows).onConflictDoNothing();
     }
   }
 

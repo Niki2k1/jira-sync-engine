@@ -5,7 +5,13 @@ import type { CustomFieldMapping } from "../src/types.ts";
 import { createTestJiraSync } from "./helpers/setup.ts";
 import { createMockJiraClient } from "./helpers/mockJira.ts";
 import type { JiraSync } from "../src/jiraSync.ts";
-import { issueOrganizations, issues, organizations, sprints } from "../src/schema/index.ts";
+import {
+  issueOrganizations,
+  issues,
+  issueSprints,
+  organizations,
+  sprints,
+} from "../src/schema/index.ts";
 import type { Version3Models } from "jira.js/version3";
 
 // ---------------------------------------------------------------------------
@@ -227,8 +233,9 @@ afterAll(async () => {
   await jiraSync.db.db
     .delete(issueOrganizations)
     .where(inArray(issueOrganizations.issueKey, ["CF-1", "CF-2"]));
+  await jiraSync.db.db.delete(issueSprints).where(inArray(issueSprints.issueKey, ["CF-1", "CF-2"]));
   await jiraSync.db.db.delete(issues).where(inArray(issues.id, ["cf-001", "cf-002"]));
-  await jiraSync.db.db.delete(sprints).where(eq(sprints.jiraId, 42));
+  await jiraSync.db.db.delete(sprints).where(inArray(sprints.jiraId, [42, 43]));
   await jiraSync.db.db.delete(organizations).where(inArray(organizations.jiraId, [100, 101]));
   await jiraSync.close();
 });
@@ -260,6 +267,88 @@ describe("sprint upsert during issue sync", () => {
   test("issue.parentKey is null when no parent", async () => {
     const rows = await jiraSync.db.db.select().from(issues).where(eq(issues.id, "cf-001"));
     expect(rows[0].parentKey).toBeNull();
+  });
+
+  test("populates issue_sprints junction for the linked sprint", async () => {
+    const joinRows = await jiraSync.db.db
+      .select()
+      .from(issueSprints)
+      .where(eq(issueSprints.issueKey, "CF-1"));
+    expect(joinRows).toHaveLength(1);
+    expect(joinRows[0].sprintId).toBe(42);
+  });
+
+  test("persists ALL sprints when issue is in multiple sprints (carry-over)", async () => {
+    // Simulate AFS-4909: ticket carried over from a closed sprint into the next active one.
+    const issue = makeIssueWithSprint("cf-001", "CF-1");
+    (issue.fields as Record<string, unknown>).customfield_10020 = [
+      {
+        id: 42,
+        name: "Sprint One",
+        state: "closed",
+        boardId: 7,
+        startDate: "2026-03-24T00:00:00.000Z",
+        endDate: "2026-04-07T00:00:00.000Z",
+        completeDate: "2026-04-07T00:00:00.000Z",
+        goal: "Ship board feature",
+      },
+      {
+        id: 43,
+        name: "Sprint Two",
+        state: "active",
+        boardId: 7,
+        startDate: "2026-04-07T00:00:00.000Z",
+        endDate: "2026-04-21T00:00:00.000Z",
+        goal: "Polish",
+      },
+    ];
+    mockClient.issueSearch.searchForIssuesUsingJqlEnhancedSearchPost.mockResolvedValueOnce({
+      issues: [issue],
+      nextPageToken: undefined,
+    });
+
+    await jiraSync.syncIssues({ jql: "key = CF-1" });
+
+    const sprintRows = await jiraSync.db.db
+      .select()
+      .from(sprints)
+      .where(inArray(sprints.jiraId, [42, 43]));
+    expect(sprintRows.map((s) => s.jiraId).sort()).toEqual([42, 43]);
+
+    const joinRows = await jiraSync.db.db
+      .select()
+      .from(issueSprints)
+      .where(eq(issueSprints.issueKey, "CF-1"));
+    expect(joinRows.map((j) => j.sprintId).sort()).toEqual([42, 43]);
+  });
+
+  test("re-syncing replaces issue_sprints rows when sprint set changes", async () => {
+    // Now the ticket has only the active sprint (closed sprint dropped).
+    const issue = makeIssueWithSprint("cf-001", "CF-1");
+    (issue.fields as Record<string, unknown>).customfield_10020 = [
+      {
+        id: 43,
+        name: "Sprint Two",
+        state: "active",
+        boardId: 7,
+        startDate: "2026-04-07T00:00:00.000Z",
+        endDate: "2026-04-21T00:00:00.000Z",
+        goal: "Polish",
+      },
+    ];
+    mockClient.issueSearch.searchForIssuesUsingJqlEnhancedSearchPost.mockResolvedValueOnce({
+      issues: [issue],
+      nextPageToken: undefined,
+    });
+
+    await jiraSync.syncIssues({ jql: "key = CF-1" });
+
+    const joinRows = await jiraSync.db.db
+      .select()
+      .from(issueSprints)
+      .where(eq(issueSprints.issueKey, "CF-1"));
+    expect(joinRows).toHaveLength(1);
+    expect(joinRows[0].sprintId).toBe(43);
   });
 });
 
