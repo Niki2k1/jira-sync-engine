@@ -57,6 +57,7 @@ export function buildJqlFields(
     "attachment",
     "resolution",
     "duedate",
+    "issuelinks",
   ];
 
   if (!mappings || mappings.length === 0) {

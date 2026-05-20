@@ -1,5 +1,5 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, or } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { Version3Client } from "jira.js";
 import type { Version3Models } from "jira.js/version3";
@@ -9,6 +9,7 @@ import { applyCustomFieldMappings, buildJqlFields } from "./fieldExtractors.ts";
 import {
   attachments,
   comments,
+  issueLinks,
   issueOrganizations,
   issues,
   issueSprints,
@@ -21,10 +22,12 @@ import {
 import type {
   Comment,
   Issue,
+  IssueLink,
   IssueOrganization,
   NewAttachment,
   NewComment,
   NewIssue,
+  NewIssueLink,
   NewIssueOrganization,
   NewIssueSprint,
   NewOrganization,
@@ -203,6 +206,7 @@ export class JiraSync {
         );
         await this.upsertIssueSprintsFromApiIssues(rawIssues);
         await this.upsertOrganizationsFromApiIssues(rawIssues);
+        await this.upsertIssueLinksFromIssues(rawIssues);
         await this.upsertAttachmentsFromApiIssues(rawIssues, new Date());
         synced += rows.length;
         nextPageToken = page.nextPageToken;
@@ -332,6 +336,7 @@ export class JiraSync {
 
     await this.upsertIssueSprintsFromWebhookIssues(rawIssues);
     await this.upsertOrganizationsFromWebhookIssues(rawIssues);
+    await this.upsertIssueLinksFromIssues(rawIssues);
     await this.upsertAttachmentsFromWebhookIssues(rawIssues, timestamp);
 
     return result;
@@ -688,6 +693,94 @@ export class JiraSync {
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // Issue link helpers
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Sync issue-link rows from raw issues. Works for both API- and webhook-shaped
+   * issues since both carry `fields.issuelinks`.
+   *
+   * Issues whose `issuelinks` field is absent (e.g. a webhook payload that
+   * didn't include it) are skipped so their existing links are not wiped.
+   */
+  private async upsertIssueLinksFromIssues(
+    rawIssues: ReadonlyArray<{ key: string; fields: unknown }>,
+  ): Promise<void> {
+    const linkRows: NewIssueLink[] = [];
+    const processedKeys: string[] = [];
+    for (const issue of rawIssues) {
+      const fields = issue.fields as Record<string, unknown> | null | undefined;
+      const raw = fields?.["issuelinks"];
+      if (!Array.isArray(raw)) continue; // field not fetched — leave links untouched
+      processedKeys.push(issue.key);
+      for (const link of raw) {
+        const row = JiraSync.toIssueLinkRow(issue.key, link);
+        if (row) linkRows.push(row);
+      }
+    }
+    await this.syncIssueLinkRows(linkRows, processedKeys);
+  }
+
+  /**
+   * Normalise one Jira `issuelinks` entry into a canonical link row.
+   *
+   * `outwardIssue` present → the current issue performs the outward verb on it.
+   * `inwardIssue` present → the linked issue performs the outward verb on the
+   * current issue. Either way `sourceKey` ends up on the outward side.
+   */
+  private static toIssueLinkRow(issueKey: string, link: unknown): NewIssueLink | null {
+    if (typeof link !== "object" || link === null) return null;
+    const l = link as {
+      id?: string | number;
+      type?: { id?: string; name?: string; inward?: string; outward?: string };
+      inwardIssue?: { key?: string };
+      outwardIssue?: { key?: string };
+    };
+    if (l.id == null) return null;
+
+    let sourceKey: string;
+    let targetKey: string;
+    if (l.outwardIssue?.key) {
+      sourceKey = issueKey;
+      targetKey = l.outwardIssue.key;
+    } else if (l.inwardIssue?.key) {
+      sourceKey = l.inwardIssue.key;
+      targetKey = issueKey;
+    } else {
+      return null;
+    }
+
+    return {
+      id: String(l.id),
+      typeId: l.type?.id ?? null,
+      typeName: l.type?.name ?? null,
+      inward: l.type?.inward ?? null,
+      outward: l.type?.outward ?? null,
+      sourceKey,
+      targetKey,
+    };
+  }
+
+  /**
+   * Replace the link rows touching the given issues.
+   *
+   * Always called with the full set of processed issue keys (even those with
+   * an empty `issuelinks` array) so links removed in Jira are cleared. A link
+   * appears on both connected issues, so `linkRows` is deduplicated by `id`.
+   */
+  private async syncIssueLinkRows(linkRows: NewIssueLink[], issueKeys: string[]): Promise<void> {
+    for (const key of [...new Set(issueKeys)]) {
+      await this.db.db
+        .delete(issueLinks)
+        .where(or(eq(issueLinks.sourceKey, key), eq(issueLinks.targetKey, key)));
+    }
+    const deduped = [...new Map(linkRows.map((r) => [r.id, r])).values()];
+    if (deduped.length > 0) {
+      await this.db.db.insert(issueLinks).values(deduped).onConflictDoNothing();
+    }
+  }
+
   private async fetchAndUpsert<TPage>(
     fetchFn: (startAt: number) => Promise<TPage>,
     processFn: (page: TPage) => Promise<number>,
@@ -942,4 +1035,14 @@ function extractProjectIds(rawIssues: JiraIssuePayload[]): string[] {
   return [...keys];
 }
 
-export type { Issue, Comment, Worklog, User, Project, Sprint, Organization, IssueOrganization };
+export type {
+  Issue,
+  Comment,
+  Worklog,
+  User,
+  Project,
+  Sprint,
+  Organization,
+  IssueOrganization,
+  IssueLink,
+};

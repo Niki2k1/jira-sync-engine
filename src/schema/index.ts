@@ -26,5 +26,8 @@ export type { IssueOrganization, NewIssueOrganization } from "./issueOrganizatio
 export { issueSprints } from "./issueSprints.ts";
 export type { IssueSprint, NewIssueSprint } from "./issueSprints.ts";
 
+export { issueLinks } from "./issueLinks.ts";
+export type { IssueLink, NewIssueLink } from "./issueLinks.ts";
+
 export { attachments } from "./attachments.ts";
 export type { Attachment, NewAttachment } from "./attachments.ts";
