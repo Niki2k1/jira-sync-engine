@@ -1,5 +1,5 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { eq, or } from "drizzle-orm";
+import { eq, isNull, or } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { Version3Client } from "jira.js";
 import type { Version3Models } from "jira.js/version3";
@@ -231,9 +231,12 @@ export class JiraSync {
   async syncComments(issueIds?: string[]): Promise<SyncResult> {
     const ids: string[] =
       issueIds ??
-      ((await this.db.db.select({ id: issues.id }).from(issues)) as Array<{ id: string }>).map(
-        (r) => r.id,
-      );
+      (
+        (await this.db.db
+          .select({ id: issues.id })
+          .from(issues)
+          .where(or(eq(issues.deleted, false), isNull(issues.deleted)))) as Array<{ id: string }>
+      ).map((r) => r.id);
 
     let synced = 0;
     let errors = 0;
@@ -276,9 +279,12 @@ export class JiraSync {
   async syncWorklogs(issueIds?: string[]): Promise<SyncResult> {
     const ids: string[] =
       issueIds ??
-      ((await this.db.db.select({ id: issues.id }).from(issues)) as Array<{ id: string }>).map(
-        (r) => r.id,
-      );
+      (
+        (await this.db.db
+          .select({ id: issues.id })
+          .from(issues)
+          .where(or(eq(issues.deleted, false), isNull(issues.deleted)))) as Array<{ id: string }>
+      ).map((r) => r.id);
 
     let synced = 0;
     let errors = 0;
@@ -328,9 +334,12 @@ export class JiraSync {
   async syncChangelog(issueIds?: string[]): Promise<SyncResult> {
     const ids: string[] =
       issueIds ??
-      ((await this.db.db.select({ id: issues.id }).from(issues)) as Array<{ id: string }>).map(
-        (r) => r.id,
-      );
+      (
+        (await this.db.db
+          .select({ id: issues.id })
+          .from(issues)
+          .where(or(eq(issues.deleted, false), isNull(issues.deleted)))) as Array<{ id: string }>
+      ).map((r) => r.id);
 
     let synced = 0;
     let errors = 0;
