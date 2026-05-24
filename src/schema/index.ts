@@ -31,3 +31,6 @@ export type { IssueLink, NewIssueLink } from "./issueLinks.ts";
 
 export { attachments } from "./attachments.ts";
 export type { Attachment, NewAttachment } from "./attachments.ts";
+
+export { changelog } from "./changelog.ts";
+export type { Changelog, NewChangelog } from "./changelog.ts";

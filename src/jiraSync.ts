@@ -8,6 +8,7 @@ import { chunkArray, DatabaseClient } from "./database/client.ts";
 import { applyCustomFieldMappings, buildJqlFields } from "./fieldExtractors.ts";
 import {
   attachments,
+  changelog,
   comments,
   issueLinks,
   issueOrganizations,
@@ -20,11 +21,13 @@ import {
   worklogs,
 } from "./schema/index.ts";
 import type {
+  Changelog,
   Comment,
   Issue,
   IssueLink,
   IssueOrganization,
   NewAttachment,
+  NewChangelog,
   NewComment,
   NewIssue,
   NewIssueLink,
@@ -115,6 +118,9 @@ export class JiraSync {
         if (event.issue) {
           await this.upsertIssues([event.issue], false, timestamp);
         }
+        if (event.issue && event.changelog) {
+          await this.upsertChangelogFromWebhook(event, timestamp);
+        }
         break;
       case "jira:issue_deleted":
         if (event.issue) {
@@ -156,10 +162,12 @@ export class JiraSync {
     const issueResult = await this.syncIssues(params);
     const commentResult = await this.syncComments();
     const worklogResult = await this.syncWorklogs();
+    const changelogResult = await this.syncChangelog();
     return {
       issues: issueResult,
       comments: commentResult,
       worklogs: worklogResult,
+      changelog: changelogResult,
     };
   }
 
@@ -221,21 +229,24 @@ export class JiraSync {
   }
 
   async syncComments(issueIds?: string[]): Promise<SyncResult> {
-    const ids =
-      issueIds ?? (await this.db.db.select({ id: issues.id }).from(issues)).map((r) => r.id);
+    const ids: string[] =
+      issueIds ??
+      ((await this.db.db.select({ id: issues.id }).from(issues)) as Array<{ id: string }>).map(
+        (r) => r.id,
+      );
 
     let synced = 0;
     let errors = 0;
     for (const batch of chunkArray(ids, CONCURRENT_ISSUE_SYNCS)) {
       const results = await Promise.allSettled(
-        batch.map((issueId) =>
+        batch.map((issueId: string) =>
           this.fetchAndUpsert(
             (startAt) =>
               this.client.issueComments.getComments({
                 issueIdOrKey: issueId,
                 startAt,
                 maxResults: DEFAULT_MAX_RESULTS,
-              }),
+              }) as Promise<Version3Models.PageOfComments>,
             async (page) => {
               const raw = (page.comments ?? []).map((c) => apiCommentToNewComment(c, issueId));
               await this.upsertCommentsRaw(raw, new Date());
@@ -263,21 +274,24 @@ export class JiraSync {
   }
 
   async syncWorklogs(issueIds?: string[]): Promise<SyncResult> {
-    const ids =
-      issueIds ?? (await this.db.db.select({ id: issues.id }).from(issues)).map((r) => r.id);
+    const ids: string[] =
+      issueIds ??
+      ((await this.db.db.select({ id: issues.id }).from(issues)) as Array<{ id: string }>).map(
+        (r) => r.id,
+      );
 
     let synced = 0;
     let errors = 0;
     for (const batch of chunkArray(ids, CONCURRENT_ISSUE_SYNCS)) {
       const results = await Promise.allSettled(
-        batch.map((issueId) =>
+        batch.map((issueId: string) =>
           this.fetchAndUpsert(
             (startAt) =>
               this.client.issueWorklogs.getIssueWorklog({
                 issueIdOrKey: issueId,
                 startAt,
                 maxResults: DEFAULT_MAX_RESULTS,
-              }),
+              }) as Promise<Version3Models.PageOfWorklogs>,
             async (page) => {
               const raw = (page.worklogs ?? []).map((w) => apiWorklogToNewWorklog(w, issueId));
               await this.upsertWorklogsRaw(raw, new Date());
@@ -297,6 +311,51 @@ export class JiraSync {
           errors += r.value.errors;
         } else {
           this.config.logger?.error({ err: r.reason }, "Failed to sync worklogs for issue");
+          errors++;
+        }
+      }
+    }
+    return { synced, errors };
+  }
+
+  /**
+   * Sync the full changelog for every issue (or the given subset) by calling
+   * `getIssue` with `expand=changelog` and flattening each history into rows.
+   *
+   * Idempotent: re-syncing the same history overwrites existing rows because
+   * `id` is derived from `"${historyId}-${itemIndex}"`.
+   */
+  async syncChangelog(issueIds?: string[]): Promise<SyncResult> {
+    const ids: string[] =
+      issueIds ??
+      ((await this.db.db.select({ id: issues.id }).from(issues)) as Array<{ id: string }>).map(
+        (r) => r.id,
+      );
+
+    let synced = 0;
+    let errors = 0;
+    for (const batch of chunkArray(ids, CONCURRENT_ISSUE_SYNCS)) {
+      const results = await Promise.allSettled(
+        batch.map(async (issueId: string) => {
+          const issue = (await this.client.issues.getIssue({
+            issueIdOrKey: issueId,
+            expand: "changelog",
+          })) as Version3Models.Issue & {
+            changelog?: { histories?: Version3Models.Changelog[] };
+          };
+          const histories = issue.changelog?.histories ?? [];
+          const rows = flattenChangelogHistories(histories, issueId, issue.key ?? null);
+          if (rows.length > 0) {
+            await this.upsertChangelogRaw(rows, new Date());
+          }
+          return rows.length;
+        }),
+      );
+      for (const r of results) {
+        if (r.status === "fulfilled") {
+          synced += r.value;
+        } else {
+          this.config.logger?.error({ err: r.reason }, "Failed to sync changelog for issue");
           errors++;
         }
       }
@@ -362,9 +421,36 @@ export class JiraSync {
     return this.upsertWorklogsRaw(rows, timestamp);
   }
 
+  /**
+   * Persist the changelog items attached to a `jira:issue_updated` /
+   * `jira:issue_created` webhook event.
+   *
+   * Author and timestamp come from the event envelope (`event.user`,
+   * `event.timestamp`) since the items themselves don't carry them.
+   */
+  async upsertChangelogFromWebhook(
+    event: JiraWebhookEvent,
+    timestamp = new Date(),
+  ): Promise<Changelog[]> {
+    if (!event.issue || !event.changelog) return [];
+    const rows = webhookChangelogToRows(event);
+    if (rows.length === 0) return [];
+    return this.upsertChangelogRaw(rows, timestamp);
+  }
+
   // ---------------------------------------------------------------------------
   // Private helpers
   // ---------------------------------------------------------------------------
+
+  private async upsertChangelogRaw(rows: NewChangelog[], timestamp: Date): Promise<Changelog[]> {
+    return this.db.upsertManyWithTimestampProtection(
+      rows,
+      changelog,
+      changelog.id,
+      changelog.lastSyncedAt,
+      timestamp,
+    ) as Promise<Changelog[]>;
+  }
 
   private async upsertCommentsRaw(rows: NewComment[], timestamp: Date): Promise<Comment[]> {
     return this.db.upsertManyWithTimestampProtection(
@@ -1018,6 +1104,67 @@ function webhookWorklogToNewWorklog(w: JiraWorklogPayload): NewWorklog {
   };
 }
 
+function flattenChangelogHistories(
+  histories: Version3Models.Changelog[],
+  issueId: string,
+  issueKey: string | null,
+): NewChangelog[] {
+  const rows: NewChangelog[] = [];
+  for (const history of histories) {
+    if (!history.id) continue;
+    const items = history.items ?? [];
+    items.forEach((item, idx) => {
+      if (!item.field) return;
+      rows.push({
+        id: `${history.id}-${idx}`,
+        issueId,
+        issueKey,
+        historyId: history.id ?? null,
+        authorAccountId: history.author?.accountId ?? null,
+        authorName: history.author?.displayName ?? null,
+        field: item.field,
+        fieldType: item.fieldtype ?? null,
+        fromValue: (item.from as string | null) ?? null,
+        fromString: item.fromString ?? null,
+        toValue: (item.to as string | null) ?? null,
+        toString: item.toString ?? null,
+        created: history.created ? new Date(history.created) : null,
+        lastSyncedAt: null,
+      });
+    });
+  }
+  return rows;
+}
+
+function webhookChangelogToRows(event: JiraWebhookEvent): NewChangelog[] {
+  if (!event.issue || !event.changelog) return [];
+  const issueId = event.issue.id;
+  const issueKey = event.issue.key ?? null;
+  const historyId = event.changelog.id;
+  const created = event.timestamp ? new Date(event.timestamp) : null;
+  const rows: NewChangelog[] = [];
+  event.changelog.items.forEach((item, idx) => {
+    if (!item.field) return;
+    rows.push({
+      id: `${historyId}-${idx}`,
+      issueId,
+      issueKey,
+      historyId,
+      authorAccountId: event.user?.accountId ?? null,
+      authorName: event.user?.displayName ?? null,
+      field: item.field,
+      fieldType: item.fieldtype ?? null,
+      fromValue: item.from,
+      fromString: item.fromString,
+      toValue: item.to,
+      toString: item.toString,
+      created,
+      lastSyncedAt: null,
+    });
+  });
+  return rows;
+}
+
 function extractUserIds(rawIssues: JiraIssuePayload[]): string[] {
   const ids = new Set<string>();
   for (const issue of rawIssues) {
@@ -1045,4 +1192,5 @@ export type {
   Organization,
   IssueOrganization,
   IssueLink,
+  Changelog,
 };

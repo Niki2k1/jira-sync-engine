@@ -7,7 +7,7 @@ import { dirname, join } from "node:path";
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-export async function runMigrations(db: PgAsyncDatabase<any, any, any, any>): Promise<void> {
+export async function runMigrations(db: PgAsyncDatabase<any, any>): Promise<void> {
   const migrationsFolder = join(__dirname, "../drizzle");
   const migrations = readMigrationFiles({ migrationsFolder });
   await migrate(migrations, db, {

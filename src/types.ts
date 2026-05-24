@@ -30,7 +30,7 @@ export type JiraSyncConfig = {
   jiraApiToken: string;
   jiraWebhookSecret?: string;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  db?: PgAsyncDatabase<any, any, any, any>; // pass your existing drizzle instance
+  db?: PgAsyncDatabase<any, any>; // pass your existing drizzle instance
   databaseUrl?: string; // used only when `db` is not provided
   poolConfig?: PoolConfig;
   schema?: string; // DB schema name, default: 'jira'
@@ -69,6 +69,7 @@ export type Sync = {
   issues?: SyncResult;
   comments?: SyncResult;
   worklogs?: SyncResult;
+  changelog?: SyncResult;
 };
 
 // Jira Cloud webhook event structure
@@ -79,6 +80,22 @@ export type JiraWebhookEvent = {
   comment?: JiraCommentPayload;
   worklog?: JiraWorklogPayload;
   user?: JiraUserPayload;
+  /**
+   * Top-level changelog attached to `jira:issue_updated` / `jira:issue_created`
+   * events. Author is the envelope-level `user` and timestamp is the envelope
+   * `timestamp` — neither is repeated inside the changelog itself.
+   */
+  changelog?: {
+    id: string;
+    items: Array<{
+      field: string;
+      fieldtype?: string;
+      from: string | null;
+      fromString: string | null;
+      to: string | null;
+      toString: string | null;
+    }>;
+  };
 };
 
 export type JiraAttachmentPayload = {
@@ -118,9 +135,13 @@ export type JiraIssuePayload = {
     [key: string]: unknown;
   };
   changelog?: {
+    id: string;
     items: Array<{
       field: string;
+      fieldtype?: string;
+      from: string | null;
       fromString: string | null;
+      to: string | null;
       toString: string | null;
     }>;
   };

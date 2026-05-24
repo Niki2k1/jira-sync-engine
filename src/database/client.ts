@@ -6,7 +6,7 @@ const CHUNK_SIZE = 250;
 const MAX_PARALLEL_QUERIES = 5;
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-type AnyDB = PgAsyncDatabase<any, any, any, any>;
+type AnyDB = PgAsyncDatabase<any, any>;
 
 export class DatabaseClient {
   readonly db: AnyDB;
