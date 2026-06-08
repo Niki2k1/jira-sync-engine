@@ -59,11 +59,29 @@ import type {
 const DEFAULT_MAX_RESULTS = 1000;
 const CONCURRENT_ISSUE_SYNCS = 10;
 
+// Service Desk customer + paged-response shapes (servicedeskapi isn't covered
+// by the Version3Client, so these calls go through a small raw-fetch helper).
+interface JsmCustomer {
+  accountId: string;
+  displayName?: string;
+  emailAddress?: string;
+}
+interface JsmPagedResponse<T> {
+  values?: T[];
+  isLastPage?: boolean;
+  size?: number;
+  start?: number;
+  limit?: number;
+}
+
 export class JiraSync {
   readonly config: JiraSyncConfig;
   readonly client: Version3Client;
   readonly db: DatabaseClient;
   private pool: Pool | null = null;
+  // Orgs whose membership we've already linked this process — avoids refetching
+  // the same customer roster on every poll.
+  private readonly orgMembersSynced = new Set<number>();
 
   constructor(config: JiraSyncConfig) {
     this.config = config;
@@ -242,26 +260,7 @@ export class JiraSync {
     let errors = 0;
     for (const batch of chunkArray(ids, CONCURRENT_ISSUE_SYNCS)) {
       const results = await Promise.allSettled(
-        batch.map((issueId: string) =>
-          this.fetchAndUpsert(
-            (startAt) =>
-              this.client.issueComments.getComments({
-                issueIdOrKey: issueId,
-                startAt,
-                maxResults: DEFAULT_MAX_RESULTS,
-              }) as Promise<Version3Models.PageOfComments>,
-            async (page) => {
-              const raw = (page.comments ?? []).map((c) => apiCommentToNewComment(c, issueId));
-              await this.upsertCommentsRaw(raw, new Date());
-              return raw.length;
-            },
-            (page) => ({
-              startAt: (page.startAt ?? 0) + (page.comments?.length ?? 0),
-              total: page.total ?? 0,
-              count: page.comments?.length ?? 0,
-            }),
-          ),
-        ),
+        batch.map((issueId: string) => this.syncCommentsForIssue(issueId)),
       );
       for (const r of results) {
         if (r.status === "fulfilled") {
@@ -274,6 +273,59 @@ export class JiraSync {
       }
     }
     return { synced, errors };
+  }
+
+  private async syncCommentsForIssue(issueId: string): Promise<SyncResult> {
+    // Single timestamp captured before the fetch: upserts and the deletion
+    // reconciliation share it, and it gives the timestamp-protection guard a
+    // stable cutoff so a comment created by a webhook after this point is not
+    // mistaken for one missing from the (older) API snapshot.
+    const syncedAt = new Date();
+    const liveIds: string[] = [];
+    const result = await this.fetchAndUpsert(
+      (startAt) =>
+        this.client.issueComments.getComments({
+          issueIdOrKey: issueId,
+          startAt,
+          maxResults: DEFAULT_MAX_RESULTS,
+        }) as Promise<Version3Models.PageOfComments>,
+      async (page) => {
+        const raw = (page.comments ?? []).map((c) => apiCommentToNewComment(c, issueId));
+        for (const c of raw) if (c.id) liveIds.push(c.id);
+        await this.upsertCommentsRaw(raw, syncedAt);
+        return raw.length;
+      },
+      (page) => ({
+        startAt: (page.startAt ?? 0) + (page.comments?.length ?? 0),
+        total: page.total ?? 0,
+        count: page.comments?.length ?? 0,
+      }),
+    );
+
+    // Only reconcile deletions when the whole comment list was fetched cleanly.
+    // The Jira REST API returns only live comments, so anything stored for this
+    // issue but absent from `liveIds` was deleted in Jira. A partial fetch
+    // (errors > 0) yields an incomplete `liveIds`, which would wrongly delete
+    // live comments — so skip reconciliation in that case.
+    if (result.errors === 0) {
+      const removed = await this.db.softDeleteMissing(
+        comments,
+        comments.id,
+        comments.issueId,
+        issueId,
+        liveIds,
+        comments.lastSyncedAt,
+        comments.deleted,
+        syncedAt,
+      );
+      if (removed > 0) {
+        this.config.logger?.debug(
+          { issueId, removed },
+          "Soft-deleted comments no longer present in Jira",
+        );
+      }
+    }
+    return result;
   }
 
   async syncWorklogs(issueIds?: string[]): Promise<SyncResult> {
@@ -751,6 +803,9 @@ export class JiraSync {
       }
     }
     await this.syncOrgJoinRows(orgRows, joinRows);
+    if (this.config.backfillRelatedEntities ?? true) {
+      await this.linkOrganizationMembers([...new Set(orgRows.map((o) => o.jiraId))]);
+    }
   }
 
   private async upsertOrganizationsFromWebhookIssues(rawIssues: JiraIssuePayload[]): Promise<void> {
@@ -786,6 +841,69 @@ export class JiraSync {
     if (joinRows.length > 0) {
       await this.db.db.insert(issueOrganizations).values(joinRows).onConflictDoNothing();
     }
+  }
+
+  /**
+   * Populate users.organizationId from JSM service-desk organisation membership.
+   * For each org we fetch its customer roster once per process and upsert those
+   * users with the org link — including customers who have no synced issues, so
+   * the full member list is available downstream. Failures are logged, not
+   * thrown, so a permissions hiccup never aborts the wider sync.
+   */
+  private async linkOrganizationMembers(orgIds: number[]): Promise<void> {
+    for (const orgId of orgIds) {
+      if (this.orgMembersSynced.has(orgId)) continue;
+      this.orgMembersSynced.add(orgId);
+      try {
+        const members = await this.fetchOrganizationMembers(orgId);
+        const rows: NewUser[] = members
+          .filter((m) => m.accountId)
+          .map((m) => ({
+            accountId: m.accountId,
+            displayName: m.displayName ?? null,
+            email: m.emailAddress ?? null,
+            organizationId: orgId,
+            lastSyncedAt: new Date(),
+          }));
+        if (rows.length > 0) {
+          await this.db.upsertMany(rows, users, users.accountId);
+        }
+      } catch (err) {
+        // Allow a retry on a later sync, and don't fail the whole run.
+        this.orgMembersSynced.delete(orgId);
+        this.config.logger?.error({ orgId, err }, "Failed to sync organization members");
+      }
+    }
+  }
+
+  private async fetchOrganizationMembers(orgId: number): Promise<JsmCustomer[]> {
+    const all: JsmCustomer[] = [];
+    const limit = 50;
+    let start = 0;
+    for (;;) {
+      const page = await this.jsmRequest<JsmPagedResponse<JsmCustomer>>(
+        `/rest/servicedeskapi/organization/${orgId}/user?start=${start}&limit=${limit}`,
+      );
+      const values = page.values ?? [];
+      all.push(...values);
+      if (page.isLastPage || values.length < limit) break;
+      start += limit;
+    }
+    return all;
+  }
+
+  /** Raw JSM REST call — servicedeskapi isn't exposed by the Version3Client. */
+  private async jsmRequest<T>(path: string): Promise<T> {
+    const auth = Buffer.from(`${this.config.jiraEmail}:${this.config.jiraApiToken}`).toString(
+      "base64",
+    );
+    const res = await fetch(`https://${this.config.jiraHost}${path}`, {
+      headers: { Authorization: `Basic ${auth}`, Accept: "application/json" },
+    });
+    if (!res.ok) {
+      throw new Error(`JSM request failed: ${path} -> ${res.status} ${res.statusText}`);
+    }
+    return (await res.json()) as T;
   }
 
   // ---------------------------------------------------------------------------

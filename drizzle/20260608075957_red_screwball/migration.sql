@@ -1,0 +1,1 @@
+ALTER TABLE "jira"."users" ADD COLUMN "organization_id" integer;
