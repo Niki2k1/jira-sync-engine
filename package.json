@@ -21,7 +21,8 @@
   },
   "files": [
     "dist",
-    "drizzle"
+    "drizzle",
+    "LICENSE"
   ],
   "type": "module",
   "exports": {

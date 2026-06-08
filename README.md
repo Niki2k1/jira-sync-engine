@@ -2,6 +2,8 @@
 
 Syncs Jira Cloud data (issues, comments, worklogs) into PostgreSQL. Supports real-time webhook ingestion and batch backfill via JQL.
 
+> **Disclaimer:** This is an independent, community-maintained project. It is not affiliated with, endorsed by, or sponsored by Atlassian. "Jira" is a trademark of Atlassian Pty Ltd, used here only to describe the service this library interoperates with.
+
 ## Installation
 
 ```bash
