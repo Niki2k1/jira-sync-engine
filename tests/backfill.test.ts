@@ -121,6 +121,73 @@ describe("syncComments", () => {
     // Cleanup
     await jiraSync.db.db.delete(comments).where(eq(comments.id, "cmt-backfill-001"));
   });
+
+  test("soft-deletes stored comments that are missing from the Jira response", async () => {
+    const past = new Date("2024-01-01T00:00:00.000Z");
+    // Two comments a prior sync had stored for this issue.
+    await jiraSync.db.db.insert(comments).values([
+      { id: "cmt-recon-keep", issueId: "bf-recon", body: "Still in Jira", lastSyncedAt: past },
+      { id: "cmt-recon-gone", issueId: "bf-recon", body: "Deleted in Jira", lastSyncedAt: past },
+    ]);
+
+    // Jira's REST API now returns only the surviving comment; the other was
+    // deleted and simply no longer appears in the response.
+    mockClient.issueComments.getComments.mockResolvedValueOnce({
+      startAt: 0,
+      maxResults: 100,
+      total: 1,
+      comments: [
+        {
+          id: "cmt-recon-keep",
+          self: "",
+          author: { accountId: "user-001", displayName: "Alice" },
+          body: "Still in Jira",
+          created: "2024-03-27T00:00:00.000Z",
+          updated: "2024-03-27T00:00:00.000Z",
+        } as unknown as Version3Models.Comment,
+      ],
+    });
+
+    const result = await jiraSync.syncComments(["bf-recon"]);
+    expect(result.errors).toBe(0);
+
+    const rows = await jiraSync.db.db
+      .select()
+      .from(comments)
+      .where(eq(comments.issueId, "bf-recon"));
+    const byId = Object.fromEntries(rows.map((r) => [r.id, r]));
+    expect(byId["cmt-recon-keep"].deleted).toBe(false);
+    expect(byId["cmt-recon-gone"].deleted).toBe(true);
+
+    // Cleanup
+    await jiraSync.db.db.delete(comments).where(eq(comments.issueId, "bf-recon"));
+  });
+
+  test("does not reconcile deletions when the comment fetch fails", async () => {
+    const past = new Date("2024-01-01T00:00:00.000Z");
+    await jiraSync.db.db.insert(comments).values({
+      id: "cmt-recon-err",
+      issueId: "bf-recon-err",
+      body: "Survives a failed fetch",
+      lastSyncedAt: past,
+    });
+
+    // A partial/failed fetch yields an incomplete live set — reconciling off it
+    // would wrongly delete live comments, so it must be skipped.
+    mockClient.issueComments.getComments.mockRejectedValueOnce(new Error("boom"));
+
+    const result = await jiraSync.syncComments(["bf-recon-err"]);
+    expect(result.errors).toBe(1);
+
+    const rows = await jiraSync.db.db
+      .select()
+      .from(comments)
+      .where(eq(comments.id, "cmt-recon-err"));
+    expect(rows[0].deleted).toBe(false);
+
+    // Cleanup
+    await jiraSync.db.db.delete(comments).where(eq(comments.issueId, "bf-recon-err"));
+  });
 });
 
 describe("syncWorklogs", () => {

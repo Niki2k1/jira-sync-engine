@@ -1,4 +1,4 @@
-import { inArray, isNull, lt, or, sql } from "drizzle-orm";
+import { and, eq, inArray, isNull, lt, notInArray, or, sql } from "drizzle-orm";
 import type { PgColumn, PgTable } from "drizzle-orm/pg-core";
 import type { PgAsyncDatabase } from "drizzle-orm/pg-core/async";
 
@@ -100,6 +100,46 @@ export class DatabaseClient {
       .where(sql`${idCol} = ${id}`)
       .returning();
     return result.length > 0;
+  }
+
+  /**
+   * Soft-delete rows in a scope (e.g. one issue's comments) that are no longer
+   * present in the live set fetched from Jira. The REST API only returns active
+   * rows, so anything stored under `scopeId` whose id is absent from `liveIds`
+   * was deleted in Jira and must be marked deleted locally — the poll path's
+   * upsert alone can never detect this.
+   *
+   * Guards:
+   * - Timestamp protection (`lastSyncedAt < syncTimestamp`) avoids clobbering a
+   *   newer webhook write (e.g. a comment created after the poll snapshot).
+   * - Already-deleted rows are skipped so we don't re-stamp them every poll.
+   *
+   * An empty `liveIds` means Jira returned no rows for the scope, so every
+   * stored row in that scope is soft-deleted. Callers MUST only invoke this
+   * after a clean, complete fetch — a partial fetch would delete live rows.
+   */
+  async softDeleteMissing(
+    table: PgTable,
+    idCol: PgColumn,
+    scopeCol: PgColumn,
+    scopeId: string,
+    liveIds: string[],
+    lastSyncedAtCol: PgColumn,
+    deletedCol: PgColumn,
+    syncTimestamp: Date = new Date(),
+  ): Promise<number> {
+    const conditions = [
+      eq(scopeCol, scopeId),
+      or(isNull(lastSyncedAtCol), lt(lastSyncedAtCol, syncTimestamp)),
+      or(isNull(deletedCol), eq(deletedCol, false)),
+    ];
+    if (liveIds.length) conditions.push(notInArray(idCol, [...new Set(liveIds)]));
+    const result = await (this.db.update(table) as ReturnType<AnyDB["update"]>)
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      .set({ deleted: true, lastSyncedAt: syncTimestamp } as any)
+      .where(and(...conditions))
+      .returning();
+    return result.length;
   }
 }
 
