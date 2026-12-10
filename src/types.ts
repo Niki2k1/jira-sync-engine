@@ -26,6 +26,12 @@ export type CustomFieldMapping = {
 
 export type JiraSyncConfig = {
   jiraHost: string; // e.g. "mycompany.atlassian.net"
+  /**
+   * Base URL for API calls when it differs from the site. Scoped API tokens,
+   * which service accounts require, only work through Atlassian's gateway:
+   * "https://api.atlassian.com/ex/jira/{cloudId}". Default: `https://${jiraHost}`.
+   */
+  jiraApiBaseUrl?: string;
   jiraEmail: string;
   jiraApiToken: string;
   jiraWebhookSecret?: string;

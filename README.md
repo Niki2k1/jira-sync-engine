@@ -47,6 +47,7 @@ await sync.close();
 ```ts
 type JiraSyncConfig = {
   jiraHost: string; // e.g. "mycompany.atlassian.net"
+  jiraApiBaseUrl?: string; // e.g. "https://api.atlassian.com/ex/jira/{cloudId}" for service-account (scoped) tokens
   jiraEmail: string;
   jiraApiToken: string;
   jiraWebhookSecret?: string; // required for webhook verification

@@ -83,10 +83,14 @@ export class JiraSync {
   // the same customer roster on every poll.
   private readonly orgMembersSynced = new Set<number>();
 
+  private get apiBaseUrl(): string {
+    return (this.config.jiraApiBaseUrl ?? `https://${this.config.jiraHost}`).replace(/\/+$/, "");
+  }
+
   constructor(config: JiraSyncConfig) {
     this.config = config;
     this.client = new Version3Client({
-      host: `https://${config.jiraHost}`,
+      host: this.apiBaseUrl,
       authentication: {
         basic: {
           email: config.jiraEmail,
@@ -897,7 +901,7 @@ export class JiraSync {
     const auth = Buffer.from(`${this.config.jiraEmail}:${this.config.jiraApiToken}`).toString(
       "base64",
     );
-    const res = await fetch(`https://${this.config.jiraHost}${path}`, {
+    const res = await fetch(`${this.apiBaseUrl}${path}`, {
       headers: { Authorization: `Basic ${auth}`, Accept: "application/json" },
     });
     if (!res.ok) {
