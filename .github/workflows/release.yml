@@ -90,4 +90,5 @@ jobs:
       - uses: danielroe/uppt/publish@4e0c42a0fd6091f59e5dfe168e69b57651e87bed # v0.5.4
         with:
           files: ${{ needs.pack.outputs.files }}
-          node-version: "25"
+          # The publish step installs the latest npm, which drops support for odd Node releases.
+          node-version: "24"
